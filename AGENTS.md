@@ -6,7 +6,6 @@ Maintenance and contribution rules for `server-audit`.
 
 - `audit.sh`: self-contained audit script. Default runs are offline and read-only (no outbound network calls, no filesystem writes). Optional flags enable network checks, structured output, state tracking, and `--fix`.
 - `skills/server-audit/SKILL.md`: full audit and remediation runbook paired with `audit.sh`.
-- `skills/audit/SKILL.md`: short `/audit` slash command wrapper for `audit.sh`.
 - `LICENSE`: MIT License.
 
 ## Supply chain and network rules

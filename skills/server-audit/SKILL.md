@@ -15,13 +15,13 @@ description: Read-only Linux security, database, and post-quantum audit using au
 7. Keep hostnames, private domains, Tailscale IDs/IPs, and real keys out of public repos.
 
 ## Slash command usage
-Both `/server-audit` and `/audit` accept optional arguments:
-- `/audit` or `/server-audit` -> run `./audit.sh` read-only locally (or ask for `<user@host>` on a non-Linux workstation).
-- `/audit <user@host>` -> run remotely over SSH without leaving files.
-- `/audit --full` -> add `--check-cves --check-kev-epss --check-upstream`.
-- `/audit --db` -> run `--only-db`.
-- `/audit --diff <state.json>` -> run `--compare-state <state.json> --format json`.
-- `/audit --fix` -> run read-only first, present exact `--fix` scope, and wait for approval before running `sudo ./audit.sh --fix`.
+`/server-audit` accepts optional arguments:
+- `/server-audit` -> run `./audit.sh` read-only locally (or ask for `<user@host>` on a non-Linux workstation).
+- `/server-audit <user@host>` -> run remotely over SSH without leaving files.
+- `/server-audit --full` -> add `--check-cves --check-kev-epss --check-upstream`.
+- `/server-audit --db` -> run `--only-db`.
+- `/server-audit --diff <state.json>` -> run `--compare-state <state.json> --format json`.
+- `/server-audit --fix` -> run read-only first, present exact `--fix` scope, and wait for approval before running `sudo ./audit.sh --fix`.
 
 ## Run
 ```bash

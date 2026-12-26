@@ -1,6 +1,6 @@
 # server-audit
 
-Linux security and post-quantum cryptography audit script (`audit.sh`) with companion agent skills (`skills/server-audit/SKILL.md` and `skills/audit/SKILL.md`).
+Linux security and post-quantum cryptography audit script (`audit.sh`) with a companion agent skill (`skills/server-audit/SKILL.md`).
 
 Default runs are offline, read-only, and make no outbound network calls or filesystem writes. Checks only run for services that are installed and adapt to the detected distro and version.
 
@@ -105,12 +105,9 @@ Accepted exceptions stay visible in reports (`status: accepted_exception`) and d
 
 </details>
 
-## Agent skills
+## Agent skill
 
-Two `SKILL.md` skills ship in this repo (compatible with Antigravity, Claude Code, Codex, Cursor, and Gemini CLI):
-
-- `skills/server-audit/SKILL.md` (`/server-audit`): full audit and remediation runbook
-- `skills/audit/SKILL.md` (`/audit`): short slash command wrapper
+Ships `skills/server-audit/SKILL.md` (`/server-audit`), compatible with Antigravity, Claude Code, Codex, Cursor, and Gemini CLI.
 
 Install with `skills`:
 
@@ -118,15 +115,15 @@ Install with `skills`:
 npx skills add ametysti/server-audit
 ```
 
-Or copy the skill directories into `.agents/skills/` (workspace), `~/.gemini/config/skills/` (Antigravity), or `~/.claude/skills/` (Claude Code).
+Or copy `skills/server-audit/` into `.agents/skills/` (workspace), `~/.gemini/config/skills/` (Antigravity), or `~/.claude/skills/` (Claude Code).
 
 ```text
-/audit                        # read-only local audit (asks for host on non-Linux)
-/audit root@<host>            # remote read-only audit over SSH (leaves no files)
-/audit root@<host> --full     # + --check-cves --check-kev-epss --check-upstream
-/audit --db                   # databases and data stores only
-/audit --diff state.json      # compare against a saved state file
-/audit --fix                  # read-only first, waits for approval before --fix
+/server-audit                        # read-only local audit (asks for host on non-Linux)
+/server-audit root@<host>            # remote read-only audit over SSH (leaves no files)
+/server-audit root@<host> --full     # + --check-cves --check-kev-epss --check-upstream
+/server-audit --db                   # databases and data stores only
+/server-audit --diff state.json      # compare against a saved state file
+/server-audit --fix                  # read-only first, waits for approval before --fix
 ```
 
 ## License
