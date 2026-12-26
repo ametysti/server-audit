@@ -34,6 +34,8 @@ jobs:
           - fedora:latest
     steps:
       - uses: actions/checkout@v4
+      - name: Pull ${{ matrix.image }}
+        run: docker pull "${{ matrix.image }}"
       - name: Build standalone release bundle
         run: bash scripts/build.sh --out dist/audit.sh
       - name: Test multi-file and standalone bundle on ${{ matrix.image }}
@@ -48,7 +50,7 @@ jobs:
           # Multi-file execution
           err_mf="$(mktemp)"
           rc=0
-          docker run --rm -v "$PWD/skills/server-audit/scripts:/sa:ro" "$img" sh -c "${setup}bash /sa/audit.sh" >/dev/null 2>"$err_mf" || rc=$?
+          docker run --rm --pull=never -v "$PWD/skills/server-audit/scripts:/sa:ro" "$img" sh -c "${setup}bash /sa/audit.sh" >/dev/null 2>"$err_mf" || rc=$?
           if [[ ! "$rc" =~ ^[0134]$ ]]; then
             echo "ERROR: multi-file $img exited $rc" >&2
             cat "$err_mf" >&2
@@ -64,7 +66,7 @@ jobs:
           # Standalone release bundle execution
           err_bd="$(mktemp)"
           rc=0
-          docker run --rm -i "$img" sh -c "${setup}bash -s" < dist/audit.sh >/dev/null 2>"$err_bd" || rc=$?
+          docker run --rm --pull=never -i "$img" sh -c "${setup}bash -s" < dist/audit.sh >/dev/null 2>"$err_bd" || rc=$?
           if [[ ! "$rc" =~ ^[0134]$ ]]; then
             echo "ERROR: bundle $img exited $rc" >&2
             cat "$err_bd" >&2
