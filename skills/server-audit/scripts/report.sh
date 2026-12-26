@@ -18,6 +18,12 @@ finalize_report() {
         printf '@@SA_BOUNDARY_9e8f1c2d:PARTIAL@@\n%s\n' "$PARTIAL_RECORDS"
         printf '@@SA_BOUNDARY_9e8f1c2d:INVENTORY@@\n%s\n' "$INVENTORY_JSON"
         printf '@@SA_BOUNDARY_9e8f1c2d:CVE@@\n%s\n' "$CVE_RESULT_JSON"
+        printf '@@SA_BOUNDARY_9e8f1c2d:CREDENTIALS@@\n%s\n' "$CRED_RESULT_JSON"
+        printf '@@SA_BOUNDARY_9e8f1c2d:AUDIT_FIM@@\n%s\n' "$AUDIT_FIM_RESULT_JSON"
+        printf '@@SA_BOUNDARY_9e8f1c2d:BACKUP_ROLLBACK@@\n%s\n' "$BACKUP_ROLLBACK_RESULT_JSON"
+        printf '@@SA_BOUNDARY_9e8f1c2d:UPSTREAM@@\n%s\n' "$UPSTREAM_RESULT_JSON"
+        printf '@@SA_BOUNDARY_9e8f1c2d:NET_PROBES@@\n%s\n' "$NET_PROBE_RESULT_JSON"
+        printf '@@SA_BOUNDARY_9e8f1c2d:PROVIDER_BOUNDARY@@\n%s\n' "$PROVIDER_BOUNDARY_JSON"
     } | SA_SCHEMA_VERSION="$AUDIT_SCHEMA_VERSION" \
         SA_STARTED_AT="$AUDIT_STARTED_AT" \
         SA_FORMAT="$OUTPUT_FORMAT" \
@@ -35,6 +41,10 @@ finalize_report() {
         SA_SKIP_DB="$SKIP_DB" \
         SA_DO_FIX="$DO_FIX" \
         SA_PROBE_ORIGIN="$PROBE_ORIGIN" \
+        SA_PROBE_HTTP_COUNT="${#PROBE_HTTP_URLS[@]}" \
+        SA_PROBE_DNS_COUNT="${#PROBE_DNS_DOMAINS[@]}" \
+        SA_BACKUP_EVIDENCE="$BACKUP_EVIDENCE_FILE" \
+        SA_VERIFY_BACKUP_ARCHIVE="$VERIFY_BACKUP_ARCHIVE" \
         SA_IS_ROOT="$IS_ROOT" \
         SA_OS_ID="$OS_ID" \
         SA_OS_PRETTY="$OS_PRETTY" \
@@ -75,6 +85,7 @@ run_audit_main() {
         run_network_proxy_checks
         run_apps_checks
         run_containers_logging_checks
+        run_net_probes
     fi
 
     finalize_report

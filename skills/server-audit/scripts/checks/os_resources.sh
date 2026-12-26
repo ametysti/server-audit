@@ -126,17 +126,31 @@ run_os_resources_checks() {
     fi
 
     # Inode usage across local filesystems
-    DF_INODE_OUT="$(df -Pi 2>/dev/null || true)"
+    DF_INODE_OUT="$(df -PiT 2>/dev/null || df -Pi 2>/dev/null || true)"
     if [[ -n "$DF_INODE_OUT" ]]; then
+        DF_INODE_HAS_TYPE="false"
+        DF_INODE_HDR="$(head -n 1 <<< "$DF_INODE_OUT" || true)"
+        if grep -q 'Type' <<< "$DF_INODE_HDR"; then
+            DF_INODE_HAS_TYPE="true"
+        fi
         INODE_BAD=0
         while read -r _di_line; do
             [[ -z "$_di_line" ]] && continue
-            _di_pct="$(awk '{gsub("%","",$5); print $5}' <<< "$_di_line")"
-            _di_mp="$(awk '{print $6}' <<< "$_di_line")"
+            if [[ "$DF_INODE_HAS_TYPE" == "true" ]]; then
+                _di_type="$(awk '{print $2}' <<< "$_di_line")"
+                _di_pct="$(awk '{gsub("%","",$6); print $6}' <<< "$_di_line")"
+                _di_mp="$(awk '{print $7}' <<< "$_di_line")"
+                case "$_di_type" in
+                    tmpfs|devtmpfs|squashfs|overlay|proc|sysfs|efivarfs|iso9660|fuse.*|9p|drvfs|nfs|nfs4|cifs|smb3|tracefs|cgroup|cgroup2|autofs|nsfs|debugfs|securityfs|pstore) continue ;;
+                esac
+            else
+                _di_pct="$(awk '{gsub("%","",$5); print $5}' <<< "$_di_line")"
+                _di_mp="$(awk '{print $6}' <<< "$_di_line")"
+            fi
             case "$_di_mp" in
                 /snap/*|/var/lib/docker/*|/var/lib/containers/*|/run/*|/dev|/dev/*|/sys/*|/proc/*) continue ;;
             esac
-            [[ "$_di_pct" =~ ^[0-9]+$ ]] || continue
+            [[ "$_di_pct" =~ ^[0-9]+$ && "$_di_pct" -le 100 ]] || continue
             if [[ "$_di_pct" -ge 95 ]]; then
                 fail "Filesystem ${_di_mp} at ${_di_pct}% inode usage" "resources.inode_usage_critical" "$_di_mp" "Remove stale small files (sessions/cache/spool) on ${_di_mp}" "manual" "true"
                 INODE_BAD=1

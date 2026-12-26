@@ -1,0 +1,7 @@
+{
+  "auditd_installed": true,
+  "auditd_active": true,
+  "auditctl_s": "enabled 1\nlost 3\nbacklog 850\nbacklog_limit 1000\n",
+  "auditctl_l": "-w /etc/passwd -p wa -k identity\n-w /etc/sudoers -p wa -k scope\n",
+  "fim_tools": ["aide"]
+}

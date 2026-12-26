@@ -1,0 +1,18 @@
+{
+  "exceptions": [
+    {
+      "finding_id": "example.finding.id",
+      "target": "*",
+      "reason": "Documented compensating control approved for synthetic example",
+      "approver": "security-owner",
+      "approval_date": "2026-01-15",
+      "expiry_date": "2026-07-15",
+      "invalidation_conditions": {
+        "fix_available": true,
+        "in_kev": true,
+        "exposure_changes_to": ["public"],
+        "severity_increases": true
+      }
+    }
+  ]
+}

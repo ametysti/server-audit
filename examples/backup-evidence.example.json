@@ -1,0 +1,18 @@
+{
+  "last_successful_snapshot_at": "2026-06-01T02:30:00Z",
+  "snapshot_location_type": "remote",
+  "remote_verified": true,
+  "snapshot_verified": true,
+  "last_restore_test_at": "2026-05-15T10:00:00Z",
+  "last_restore_test_result": "passed",
+  "encryption_verified": true,
+  "retention_policy": "daily=14,weekly=8,monthly=6",
+  "immutability_enabled": true,
+  "deletion_protection": true,
+  "separate_credentials": true,
+  "pre_update_snapshots_verified": true,
+  "rollback_tested": true,
+  "recovery_runbooks": true,
+  "break_glass_verified": true,
+  "revocation_reviewed_at": "2026-05-01T00:00:00Z"
+}

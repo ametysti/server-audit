@@ -1,0 +1,27 @@
+{
+  "services": [
+    {
+      "id": "container:podman:appuser:example-db-app",
+      "category": "application_service",
+      "installation_source": "container",
+      "state": "running",
+      "container": {
+        "name": "example-db-app",
+        "image": "ghcr.io/example/db-app:latest",
+        "image_digest": "unknown",
+        "oci_labels": {"io.containers.autoupdate": "registry"},
+        "mounts": [{"type": "bind", "source": "/srv/data", "destination": "/data", "rw": true}],
+        "healthcheck": {"configured": false, "status": "not_configured"}
+      },
+      "network": {"exposure": "public"},
+      "update_mechanism": {"mechanism": "podman_auto_update:registry", "mode": "automatic"}
+    }
+  ],
+  "container_images": [
+    {"runtime": "podman", "runtime_owner": "appuser", "repository": "ghcr.io/example/db-app", "tag": "latest", "id": "abc123", "digest": "unknown"}
+  ],
+  "deployment_definitions": [
+    {"type": "compose", "path": "/nonexistent-synthetic-path/compose.yml", "images": ["ghcr.io/example/db-app:latest"]}
+  ],
+  "schedules": []
+}

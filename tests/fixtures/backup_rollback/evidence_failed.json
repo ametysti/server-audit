@@ -1,0 +1,7 @@
+{
+  "last_successful_snapshot_at": "2020-01-01T00:00:00Z",
+  "snapshot_location_type": "remote",
+  "remote_verified": true,
+  "last_restore_test_at": "2020-01-02T00:00:00Z",
+  "last_restore_test_result": "failed"
+}

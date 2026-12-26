@@ -1,0 +1,3 @@
+Defaults env_keep += "LD_PRELOAD"
+alice ALL=(ALL) NOPASSWD: /usr/bin/python3 /opt/tool.py
+bob ALL=(ALL) /bin/cat /var/log/*

@@ -16,8 +16,8 @@ Maintenance and contribution rules for `server-audit`.
 ## Supply chain and network rules
 
 - Default mode makes zero outbound network calls and zero filesystem writes.
-- `--probe-origin` is opt-in and only connects to the user-specified target.
-- `--check-cves` only queries `https://api.osv.dev` (IPv6-native, distro-aware package matching and discovered lockfiles).
+- `--probe-origin`, `--probe-http`, and `--probe-dns` are opt-in and only connect to the user-specified target(s).
+- `--check-cves` only queries `https://api.osv.dev` (IPv6-native, distro-aware package matching, discovered lockfiles, and container images via local `trivy`/`grype`/`syft` or read-only `/proc/<pid>/root` extraction).
 - `--check-kev-epss` is opt-in (used with `--check-cves`) and only queries these official endpoints with explicit timeouts:
   - `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json`
   - `https://api.first.org/data/v1/epss`
@@ -30,6 +30,7 @@ Maintenance and contribution rules for `server-audit`.
 ## Safety rules
 
 - Never auto-edit firewall rules (`nftables`, `ufw`, `firewalld`), reverse proxy configs (`haproxy.cfg`, Nginx, Caddy, Traefik, Apache), or database configs in `--fix`.
+- Never execute automatic rollbacks, production restores, account locks, password resets, or FIM baseline overwrites.
 - Never print, log, store, or echo database passwords, tokens, private keys, connection strings, `Config.Env` values, full password hashes, or auth file contents. Redact secrets recursively before rendering or writing text, JSON, Markdown, or state output.
 - Write opt-in state and report files (`--state-file`, `--json-out`, `--markdown-out`) atomically with `0600` permissions (`0700` for newly created parent directories).
 - Keep exit codes distinct: `0` clean, `1` FAIL findings, `2` usage/runtime error, `3` warnings only, `4` partial audit (no FAIL, incomplete coverage).
@@ -44,5 +45,7 @@ Public repository. Never commit hostnames, private domains, Tailscale tailnet ID
 ## Testing and conventions
 
 - Use pure LF (`\n`) line endings, UTF-8 without BOM, plain technical prose, no em-dashes, and no `# --- ... ---` banner comments.
+- Never put a standalone line equal to `PY` in `skills/server-audit/scripts/py/*.py` (`scripts/build.sh` heredoc delimiter).
+- Require synthetic fixtures only in tests and examples; never commit real hostnames, users, domains, IPs, paths, logs, or credentials.
 - Never pipe commands directly into `grep -q` under `set -euo pipefail`; capture output into a variable first to avoid SIGPIPE races.
 - Validate with `bash tests/test_audit.sh --smoke` (tests both multi-file execution and a temporary standalone release bundle) and run `./audit.sh` read-only across supported Linux distributions before merging changes.

@@ -1,0 +1,14 @@
+[Unit]
+Description=Weekly full read-only server-audit (CVEs, KEV/EPSS, upstream)
+After=network-online.target
+Wants=network-online.target
+OnFailure=server-audit-alert@%n.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/bin/sh -c '/usr/local/sbin/audit.sh --check-cves --check-kev-epss --check-upstream --state-file /var/lib/server-audit/state.json --changes-only --json-out /var/log/server-audit/weekly.json --markdown-out /var/log/server-audit/weekly.md; rc=$?; if [ "$rc" -eq 0 ]; then date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ > /var/lib/server-audit/last-success-weekly; fi; exit "$rc"'
+SuccessExitStatus=0
+NoNewPrivileges=true
+ProtectHome=read-only
+PrivateTmp=true

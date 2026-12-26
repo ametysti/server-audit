@@ -1,0 +1,65 @@
+{
+  "schema_version": "1.0",
+  "started_at": "2026-06-01T03:00:00Z",
+  "finished_at": "2026-06-01T03:00:04Z",
+  "host": {
+    "os_id": "debian",
+    "os_pretty": "Debian GNU/Linux 13 (synthetic)",
+    "kernel": "6.12.0-synthetic",
+    "arch": "x86_64",
+    "is_root": true,
+    "openssl_version": "OpenSSL 3.5.0",
+    "openssl_pq": true
+  },
+  "result": "partial",
+  "exit_code": 4,
+  "summary": {
+    "passed": 12,
+    "info": 4,
+    "warnings": 0,
+    "failed": 0,
+    "warnings_unaccepted": 0,
+    "failed_unaccepted": 0,
+    "accepted_exceptions": 0,
+    "services_discovered": 1,
+    "unknown_services": 0,
+    "skipped_checks": 0,
+    "partial_coverage_items": 1,
+    "partial": true
+  },
+  "coverage": {
+    "provider_boundary": "unverified",
+    "http_tls_dns": "unverified",
+    "auditd": "verified",
+    "fim": "verified",
+    "capabilities": "verified",
+    "acls": "verified",
+    "container_cves": "partial",
+    "backups": "verified",
+    "rollback": "verified",
+    "upstream": "unverified"
+  },
+  "inventory": {
+    "services": [
+      {
+        "id": "container:podman:appuser:example-api",
+        "display_name": "example-api",
+        "category": "application_service",
+        "identity_confidence": "high",
+        "installation_source": "container",
+        "version": "1.2.3",
+        "network": {
+          "exposure": "localhost_only"
+        }
+      }
+    ]
+  },
+  "findings": [],
+  "partial_coverage": [
+    {
+      "area": "container_cve",
+      "reason": "no_scanner_available",
+      "detail": "Container image ghcr.io/example/api:1.2.3 not scanned (synthetic sample)"
+    }
+  ]
+}

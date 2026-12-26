@@ -3,6 +3,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -10,6 +11,277 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+# Pure-Python container image package DB parsers (Priority 1)
+def map_os_release_to_osv(os_release_text):
+    os_rel = {}
+    for raw in (os_release_text or "").splitlines():
+        line = raw.strip()
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            os_rel[k.strip()] = v.strip().strip('"').strip("'")
+    oid = os_rel.get("ID", "").lower()
+    vid = os_rel.get("VERSION_ID", "")
+    if oid == "debian" and vid:
+        return f"Debian:{vid.split('.')[0]}"
+    if oid == "ubuntu" and vid:
+        lts = ":LTS" if vid in ("20.04", "22.04", "24.04", "26.04") else ""
+        return f"Ubuntu:{vid}{lts}"
+    if oid == "alpine" and vid:
+        mm = ".".join(vid.split(".")[:2])
+        return f"Alpine:v{mm}"
+    if oid in ("rocky", "almalinux") and vid:
+        maj = vid.split(".")[0]
+        return ("Rocky Linux:" if oid == "rocky" else "AlmaLinux:") + maj
+    return None
+
+def parse_dpkg_status(text):
+    pkgs = []
+    seen = set()
+    for block in (text or "").split("\n\n"):
+        status = ""
+        pkg = ""
+        src = ""
+        ver = ""
+        for raw in block.splitlines():
+            if raw.startswith("Status:"):
+                status = raw.split(":", 1)[1].strip()
+            elif raw.startswith("Package:"):
+                pkg = raw.split(":", 1)[1].strip()
+            elif raw.startswith("Source:"):
+                src = raw.split(":", 1)[1].strip().split(" ", 1)[0]
+            elif raw.startswith("Version:"):
+                ver = raw.split(":", 1)[1].strip()
+        if "install ok installed" in status and ver and (src or pkg):
+            name = src or pkg
+            if (name, ver) not in seen:
+                seen.add((name, ver))
+                pkgs.append((name, ver))
+    return pkgs
+
+def parse_apk_installed(text):
+    pkgs = []
+    seen = set()
+    for block in (text or "").split("\n\n"):
+        name = ""
+        ver = ""
+        for raw in block.splitlines():
+            if raw.startswith("P:"):
+                name = raw[2:].strip()
+            elif raw.startswith("V:"):
+                ver = raw[2:].strip()
+        if name and ver and (name, ver) not in seen:
+            seen.add((name, ver))
+            pkgs.append((name, ver))
+    return pkgs
+
+IGNORED_URGENCY = {"unimportant", "end-of-life", "ignored"}
+
+def cvss3_score(vec):
+    try:
+        parts = dict(p.split(":", 1) for p in vec.split("/")[1:])
+        av = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}[parts["AV"]]
+        ac = {"L": 0.77, "H": 0.44}[parts["AC"]]
+        scope_changed = parts["S"] == "C"
+        pr = {"N": 0.85, "L": 0.68 if scope_changed else 0.62, "H": 0.5 if scope_changed else 0.27}[parts["PR"]]
+        ui = {"N": 0.85, "R": 0.62}[parts["UI"]]
+        cia = {"H": 0.56, "L": 0.22, "N": 0.0}
+        iss = 1 - (1 - cia[parts["C"]]) * (1 - cia[parts["I"]]) * (1 - cia[parts["A"]])
+        if scope_changed:
+            impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15
+        else:
+            impact = 6.42 * iss
+        if impact <= 0:
+            return 0.0
+        expl = 8.22 * av * ac * pr * ui
+        raw = min(1.08 * (impact + expl), 10) if scope_changed else min(impact + expl, 10)
+        return math.ceil(raw * 10 - 1e-9) / 10
+    except Exception:
+        return None
+
+def extract_cve_id(vid, vd):
+    for cand in list((vd.get("upstream") or []) if vd else []) + [vid]:
+        if re.match(r"^CVE-\d{4}-\d+$", str(cand)):
+            return str(cand)
+    return str((vd.get("upstream") or [vid])[0]) if vd else vid
+
+def norm_urgency(raw):
+    u = str(raw or "").strip().lower()
+    if u in ("not yet assigned", "high", "medium", "low", "unimportant", "end-of-life", "ignored"):
+        return u
+    return "unknown" if not u else u
+
+def band(score):
+    if score is None or score < 0:
+        return "UNSCORED"
+    if score >= 9.0:
+        return "CRITICAL"
+    if score >= 7.0:
+        return "HIGH"
+    if score >= 4.0:
+        return "MEDIUM"
+    return "LOW"
+
+def triage_container_osv(cvm, rec, im_ref, im_dig, img_slug, eco_filter, scanner_label, details_map, add_finding_fn, add_partial_fn, kev_lookup=None, epss_lookup=None, detail_fetcher=None):
+    kev_lookup = kev_lookup or {}
+    epss_lookup = epss_lookup or {}
+    rec.setdefault("ignored_count", 0)
+    missing_vids = [vid_c for vid_c in sorted(cvm.keys()) if vid_c not in details_map]
+    if missing_vids and detail_fetcher is not None:
+        with ThreadPoolExecutor(max_workers=24) as pool:
+            fetched = dict(pool.map(detail_fetcher, missing_vids))
+        details_map.update(fetched)
+        failed_c = [v for v in missing_vids if not fetched.get(v)]
+        if failed_c:
+            add_partial_fn("container_cve", "detail_fetch_failed", f"{len(failed_c)} of {len(missing_vids)} OSV detail fetch(es) failed for {im_ref}")
+
+    c_fixable = []
+    c_unfixed = []
+    for vid_c, pkset in sorted(cvm.items()):
+        vd = details_map.get(vid_c)
+        if not vd:
+            continue
+        score = None
+        for s_obj in vd.get("severity", []) or []:
+            if str(s_obj.get("type", "")).startswith("CVSS_V3"):
+                score = cvss3_score(str(s_obj.get("score", "")))
+                if score is not None:
+                    break
+        ecos = set()
+        pkg_names = set()
+        for entry_s in pkset:
+            # Format: "eco:name@ver" (ecosystem itself may contain ':', e.g. "Debian:13" or "Ubuntu:24.04:LTS")
+            if "@" in entry_s:
+                eco_name_part, _ver_part = entry_s.rsplit("@", 1)
+                if ":" in eco_name_part:
+                    e_part, n_part = eco_name_part.rsplit(":", 1)
+                    ecos.add(e_part)
+                    pkg_names.add(n_part)
+        if eco_filter:
+            ecos.add(eco_filter)
+        fixed = None
+        urgency = ""
+        for a in vd.get("affected", []) or []:
+            pkg = a.get("package", {})
+            if pkg.get("ecosystem") not in ecos or pkg.get("name") not in pkg_names:
+                continue
+            urgency = str((a.get("ecosystem_specific") or {}).get("urgency", "")).lower()
+            for rng in a.get("ranges", []) or []:
+                for ev in rng.get("events", []) or []:
+                    if "fixed" in ev:
+                        fixed = ev["fixed"]
+        u_key = norm_urgency(urgency)
+        cve_id = extract_cve_id(vid_c, vd)
+        in_kev = cve_id in kev_lookup
+        kev_due = kev_lookup.get(cve_id, "")
+        epss_info = epss_lookup.get(cve_id)
+        epss_score = epss_info["epss"] if epss_info else None
+        if in_kev:
+            rec["kev_matches"] += 1
+        item = {
+            "osv_id": vid_c,
+            "cve_id": cve_id,
+            "score": score,
+            "band": band(score),
+            "packages": sorted(pkset),
+            "package_names": sorted(pkg_names),
+            "fixed": fixed or "",
+            "urgency": u_key,
+            "in_kev": in_kev,
+            "kev_due_date": kev_due,
+            "epss_score": epss_score,
+        }
+        if fixed:
+            c_fixable.append(item)
+        elif u_key in IGNORED_URGENCY and not in_kev:
+            rec["ignored_count"] += 1
+        else:
+            c_unfixed.append(item)
+
+    c_fixable.sort(key=lambda x: (1 if x["in_kev"] else 0, x["score"] if x["score"] is not None else -1.0, x["cve_id"]), reverse=True)
+    c_unfixed.sort(key=lambda x: (1 if x["in_kev"] else 0, x["score"] if x["score"] is not None else -1.0, x["cve_id"]), reverse=True)
+    rec["fixable"] += len(c_fixable)
+    rec["unfixed"] += len(c_unfixed)
+    if c_fixable:
+        rec["security_release_status"] = "fix_available_rebuild_needed"
+
+    for item in c_fixable[:40]:
+        b = item["band"]
+        sc = item["score"] if item["score"] is not None else "n/a"
+        lvl_c = "FAIL" if (b in ("CRITICAL", "HIGH") or item["in_kev"]) else ("WARN" if b == "MEDIUM" else "INFO")
+        ctx_parts = [f"digest={im_dig[:24]}", f"scanner={scanner_label}", f"urgency={item['urgency']}"]
+        if item["in_kev"]:
+            ctx_parts.append(f"KEV=yes(due:{item['kev_due_date']})")
+        if item["epss_score"] is not None:
+            ctx_parts.append(f"EPSS={item['epss_score']:.2f}")
+        add_finding_fn(
+            lvl_c,
+            f"cve.container.fixable.{item['cve_id'].lower()}.{img_slug}",
+            im_ref,
+            f"Container image {im_ref}: {item['cve_id']} [{b} {sc}] fix available ({item['fixed']}) in {', '.join(item['packages'][:4])} ({', '.join(ctx_parts)})",
+            evidence=", ".join(ctx_parts),
+            recommendation=f"Rebuild or update {im_ref} to pick up fixed version {item['fixed']}",
+            fixability="fix_available",
+            approval_required=True,
+        )
+
+    urgent_unfixed = 0
+    for item in c_unfixed:
+        if (item["score"] is not None and item["score"] >= 9.0) or item["in_kev"]:
+            urgent_unfixed += 1
+            b = item["band"]
+            sc = item["score"] if item["score"] is not None else "n/a"
+            ctx_parts = [f"digest={im_dig[:24]}", f"scanner={scanner_label}", f"urgency={item['urgency']}"]
+            if item["in_kev"]:
+                ctx_parts.append(f"KEV=yes(due:{item['kev_due_date']})")
+            add_finding_fn(
+                "WARN",
+                f"cve.container.unfixed.{item['cve_id'].lower()}.{img_slug}",
+                im_ref,
+                f"Container image {im_ref}: {item['cve_id']} [{b} {sc}] has no fix yet in {', '.join(item['packages'][:4])} ({', '.join(ctx_parts)})",
+                evidence=", ".join(ctx_parts),
+                recommendation="Verify whether affected code path is reachable and monitor upstream image/distro tracker",
+                fixability="unfixed",
+                approval_required=False,
+            )
+
+    if not c_fixable and urgent_unfixed == 0:
+        add_finding_fn(
+            "PASS",
+            f"cve.container.no_urgent_findings.{img_slug}",
+            im_ref,
+            f"Container image {im_ref} ({eco_filter or 'multi'}) via {scanner_label}: 0 fixable CVEs, 0 unfixed CRITICAL/KEV CVEs across {rec['packages_queried']} packages (unfixed={rec['unfixed']}, ignored={rec['ignored_count']})",
+            evidence=f"digest={im_dig[:24]},scanner={scanner_label}",
+            fixability="none",
+            approval_required=False,
+        )
+
+if len(sys.argv) > 1 and sys.argv[1] == "--test-parse-container":
+    mode = sys.argv[2] if len(sys.argv) > 2 else "dpkg"
+    data = sys.stdin.read()
+    if mode == "dpkg":
+        print(json.dumps(parse_dpkg_status(data)))
+    elif mode == "apk":
+        print(json.dumps(parse_apk_installed(data)))
+    elif mode == "os":
+        print(json.dumps({"ecosystem": map_os_release_to_osv(data)}))
+    sys.exit(0)
+
+if len(sys.argv) > 1 and sys.argv[1] == "--test-triage-container":
+    payload = json.loads(sys.stdin.read() or "{}")
+    cvm_t = {k: set(v) for k, v in (payload.get("cvm") or {}).items()}
+    det_t = dict(payload.get("details") or {})
+    eco_t = payload.get("ecosystem") or ""
+    rec_t = {"packages_queried": payload.get("packages_queried", 1), "fixable": 0, "unfixed": 0, "ignored_count": 0, "kev_matches": 0, "security_release_status": "unknown_no_registry_check"}
+    out_f = []
+    out_p = []
+    def _af(level, fid, target, message, evidence="", risk="", recommendation="", fixability="unknown", approval_required=False, extra=None):
+        out_f.append({"level": level, "id": fid, "target": target, "message": message, "fixability": fixability})
+    def _ap(area, reason, detail=""):
+        out_p.append({"area": area, "reason": reason, "detail": detail})
+    triage_container_osv(cvm_t, rec_t, "example.invalid/app:1.0", "sha256:0000000000000000", "example-app", eco_t, "rootfs_osv", det_t, _af, _ap, kev_lookup=payload.get("kev_map") or {})
+    print(json.dumps({"rec": rec_t, "findings": out_f, "partial_coverage": out_p}))
+    sys.exit(0)
 
 CHECK_KEV_EPSS = os.environ.get("AUDIT_CHECK_KEV_EPSS", "false") == "true"
 try:
@@ -86,7 +358,8 @@ def base_summary(ecosystem="unknown"):
         "lockfile_packages_omitted_by_cap": 0,
         "lockfile_fixable": 0,
         "lockfile_unfixed": 0,
-        "coverage_note": "OSV checks host distribution packages only. It does not scan container image OS packages, language dependencies, or custom binaries.",
+        "container_images": [],
+        "coverage_note": "OSV checks host distribution packages and discovered lockfiles; container image scan status is recorded per image in cve_summary.container_images.",
     }
 
 def safe_read_lockfile(path, limit=4 * 1024 * 1024):
@@ -270,18 +543,33 @@ def collect_lockfile_packages(artifact_list):
                 pkg_sources.setdefault((eco, name, ver), set()).add(path)
     return scanned, pkg_sources
 
-def finish(summary):
-    if has_containers or has_custom_bins:
+def finish(summary, container_cov="unverified"):
+    if has_containers and container_cov != "verified":
+        add_finding(
+            "INFO",
+            "cve.host_only_coverage_note",
+            "host_packages",
+            "Host OS package CVEs never prove container images are safe; one or more container images could not be fully scanned (see cve_summary.container_images and partial_coverage).",
+            recommendation="Install a local container scanner (trivy, grype, or syft) or run as root with readable container rootfs for complete image CVE coverage",
+            fixability="manual",
+            approval_required=False,
+        )
+    elif has_custom_bins:
         add_finding(
             "INFO",
             "cve.host_only_coverage_note",
             "host_packages",
             summary["coverage_note"],
-            recommendation="Scan container images and custom binaries separately for full application coverage",
+            recommendation="Scan custom binaries separately for full application coverage",
             fixability="manual",
             approval_required=False,
         )
-    print(json.dumps({"findings": findings, "cve_summary": summary, "partial_coverage": partial_coverage}))
+    print(json.dumps({
+        "findings": findings,
+        "cve_summary": summary,
+        "partial_coverage": partial_coverage,
+        "coverage": {"container_cves": container_cov},
+    }))
     sys.exit(0)
 
 def _on_alarm(_signum, _frame):
@@ -467,33 +755,13 @@ except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
     finish(summary)
 
 if not vuln_map and not lockfile_vuln_map:
+    host_scope_note = " (host packages only; container images evaluated separately)" if has_containers else ""
     if ecosystem is not None and selected:
-        add_finding("PASS", "cve.no_findings", ecosystem, f"OSV CVE audit found 0 known unpatched vulnerabilities across {len(selected)} host packages ({ecosystem})" + (f" and {len(lockfile_selected)} lockfile packages" if lockfile_selected else ""))
+        add_finding("PASS", "cve.no_findings", ecosystem, f"OSV CVE audit found 0 known unpatched vulnerabilities across {len(selected)} host packages ({ecosystem}){host_scope_note}" + (f" and {len(lockfile_selected)} lockfile packages" if lockfile_selected else ""))
     elif lockfile_selected:
         add_finding("PASS", "cve.lockfile.no_findings", "lockfiles", f"OSV CVE audit found 0 known vulnerabilities across {len(lockfile_selected)} lockfile packages ({lockfiles_scanned} lockfile(s))")
-    finish(summary)
-
-def cvss3_score(vec):
-    try:
-        parts = dict(p.split(":", 1) for p in vec.split("/")[1:])
-        av = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}[parts["AV"]]
-        ac = {"L": 0.77, "H": 0.44}[parts["AC"]]
-        scope_changed = parts["S"] == "C"
-        pr = {"N": 0.85, "L": 0.68 if scope_changed else 0.62, "H": 0.5 if scope_changed else 0.27}[parts["PR"]]
-        ui = {"N": 0.85, "R": 0.62}[parts["UI"]]
-        cia = {"H": 0.56, "L": 0.22, "N": 0.0}
-        iss = 1 - (1 - cia[parts["C"]]) * (1 - cia[parts["I"]]) * (1 - cia[parts["A"]])
-        if scope_changed:
-            impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15
-        else:
-            impact = 6.42 * iss
-        if impact <= 0:
-            return 0.0
-        expl = 8.22 * av * ac * pr * ui
-        raw = min(1.08 * (impact + expl), 10) if scope_changed else min(impact + expl, 10)
-        return math.ceil(raw * 10 - 1e-9) / 10
-    except Exception:
-        return None
+    if not has_containers:
+        finish(summary)
 
 def fetch_detail(vid):
     try:
@@ -505,8 +773,10 @@ def fetch_detail(vid):
 
 vuln_ids = sorted(set(vuln_map.keys()) | set(lockfile_vuln_map.keys()))
 summary["detail_fetch_attempted"] = len(vuln_ids)
-with ThreadPoolExecutor(max_workers=24) as pool:
-    details = dict(pool.map(fetch_detail, vuln_ids))
+details = {}
+if vuln_ids:
+    with ThreadPoolExecutor(max_workers=24) as pool:
+        details = dict(pool.map(fetch_detail, vuln_ids))
 
 failed_details = [vid for vid, vd in details.items() if not vd]
 summary["detail_fetch_failed"] = len(failed_details)
@@ -516,12 +786,6 @@ if failed_details:
 # Optional CISA KEV + FIRST EPSS enrichment
 kev_map = {}   # cve_id -> dueDate
 epss_map = {}  # cve_id -> {"epss": float, "percentile": float}
-
-def extract_cve_id(vid, vd):
-    for cand in list((vd.get("upstream") or []) if vd else []) + [vid]:
-        if re.match(r"^CVE-\d{4}-\d+$", str(cand)):
-            return str(cand)
-    return str((vd.get("upstream") or [vid])[0]) if vd else vid
 
 all_cves = sorted({extract_cve_id(vid, vd) for vid, vd in details.items() if re.match(r"^CVE-\d{4}-\d+$", extract_cve_id(vid, vd))})
 
@@ -628,25 +892,6 @@ def match_services(pkg_names):
     else:
         hint = "unknown_reachability"
     return matched, max_exp, hint
-
-IGNORED_URGENCY = {"unimportant", "end-of-life", "ignored"}
-
-def norm_urgency(raw):
-    u = str(raw or "").strip().lower()
-    if u in ("not yet assigned", "high", "medium", "low", "unimportant", "end-of-life", "ignored"):
-        return u
-    return "unknown" if not u else u
-
-def band(score):
-    if score is None or score < 0:
-        return "UNSCORED"
-    if score >= 9.0:
-        return "CRITICAL"
-    if score >= 7.0:
-        return "HIGH"
-    if score >= 4.0:
-        return "MEDIUM"
-    return "LOW"
 
 actionable = []
 unfixed = []
@@ -791,11 +1036,12 @@ for item in unfixed:
 
 if not actionable and not any((u["score"] is not None and u["score"] >= 9.0) or u["in_kev"] for u in unfixed):
     if ecosystem is not None and selected:
+        host_scope_note = " (host packages only; container images evaluated separately)" if has_containers else ""
         add_finding(
             "PASS",
             "cve.no_urgent_findings",
             ecosystem,
-            f"OSV found no fixable CVEs, no unfixed CRITICAL CVEs, and no KEV matches across {len(selected)} host packages ({ecosystem})",
+            f"OSV found no fixable CVEs, no unfixed CRITICAL CVEs, and no KEV matches across {len(selected)} host packages ({ecosystem}){host_scope_note}",
         )
 
 lf_actionable = []
@@ -909,4 +1155,222 @@ for item in lf_unfixed:
 if lockfiles_scanned > 0 and not lf_actionable and not any((u["score"] is not None and u["score"] >= 9.0) or u["in_kev"] for u in lf_unfixed):
     add_finding("PASS", "cve.lockfile.no_urgent_findings", "lockfiles", f"OSV found no fixable CVEs, no unfixed CRITICAL CVEs, and no KEV matches across {len(lockfile_selected)} lockfile packages ({lockfiles_scanned} lockfile(s))")
 
-finish(summary)
+# Priority 1: Container image vulnerability scanning (separate from host OS packages)
+container_cov = "unverified"
+if has_containers:
+    img_groups = {}
+    for s in services:
+        if not isinstance(s, dict) or s.get("installation_source") != "container":
+            continue
+        ct = s.get("container") or {}
+        im_ref = str(ct.get("image") or "unknown")
+        im_dig = str(ct.get("image_digest") or "unknown")
+        key = (im_ref, im_dig)
+        ent = img_groups.setdefault(key, {"image": im_ref, "digest": im_dig, "containers": [], "state_pids": [], "working_dirs": []})
+        ent["containers"].append(str(ct.get("name") or s.get("id", "unknown")))
+        spid = ct.get("state_pid") or 0
+        if isinstance(spid, int) and spid > 0:
+            ent["state_pids"].append(spid)
+        wd = str(ct.get("working_dir") or "")
+        if wd:
+            ent["working_dirs"].append(wd)
+
+    has_trivy = shutil.which("trivy") is not None
+    has_grype = shutil.which("grype") is not None
+    has_syft = shutil.which("syft") is not None
+    is_root_proc = hasattr(os, "geteuid") and os.geteuid() == 0
+
+    def query_osv_batch(items):
+        vm = {}
+        for i in range(0, len(items), 200):
+            chunk = items[i:i + 200]
+            body = json.dumps({
+                "queries": [
+                    {"package": {"name": n, "ecosystem": e}, "version": v}
+                    for e, n, v in chunk
+                ]
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.osv.dev/v1/querybatch",
+                data=body,
+                headers={"Content-Type": "application/json", "User-Agent": "server-audit"},
+                method="POST",
+            )
+            set_alarm(15)
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+            set_alarm(0)
+            for (e, n, v), entry in zip(chunk, res.get("results", [])):
+                for vv in entry.get("vulns", []) or []:
+                    vid_c = vv.get("id")
+                    if vid_c:
+                        vm.setdefault(vid_c, set()).add(f"{e}:{n}@{v}")
+        return vm
+
+    def run_scanner_json(cmd, timeout=15):
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=timeout, check=False)
+            if r.returncode == 0 and (r.stdout or "").strip():
+                return json.loads(r.stdout)
+        except Exception:
+            pass
+        return None
+
+    verified_imgs = 0
+    for (im_ref, im_dig), ent in list(img_groups.items())[:20]:
+        scan_time = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rec = {
+            "image": im_ref,
+            "image_digest": im_dig,
+            "containers": sorted(set(ent["containers"]))[:10],
+            "scan_time": scan_time,
+            "scanner": "none",
+            "sbom_source": "none",
+            "ecosystem": "unknown",
+            "packages_queried": 0,
+            "fixable": 0,
+            "unfixed": 0,
+            "ignored_count": 0,
+            "kev_matches": 0,
+            "security_release_status": "unknown_no_registry_check",
+            "status": "partial",
+        }
+        img_slug = re.sub(r"[^a-z0-9._-]+", "-", im_ref.lower()).strip("-")[:40] or "unknown"
+
+        # 1. Local trivy (offline cached DB)
+        if has_trivy and im_ref != "unknown":
+            tdata = run_scanner_json(["trivy", "image", "--format", "json", "--quiet", "--skip-db-update", im_ref], timeout=15)
+            if isinstance(tdata, dict):
+                rec["scanner"] = "trivy"
+                rec["sbom_source"] = "trivy_image"
+                rec["status"] = "verified"
+                for res_obj in (tdata.get("Results") or []):
+                    for vuln in (res_obj.get("Vulnerabilities") or []):
+                        vid_c = str(vuln.get("VulnerabilityID") or "")
+                        pkg_c = str(vuln.get("PkgName") or "")
+                        ver_c = str(vuln.get("InstalledVersion") or "")
+                        fix_c = str(vuln.get("FixedVersion") or "")
+                        sev_c = str(vuln.get("Severity") or "UNKNOWN").upper()
+                        if fix_c:
+                            rec["fixable"] += 1
+                            lvl_c = "FAIL" if sev_c in ("CRITICAL", "HIGH") else ("WARN" if sev_c == "MEDIUM" else "INFO")
+                            add_finding(lvl_c, f"cve.container.fixable.{vid_c.lower()}.{img_slug}", im_ref,
+                                        f"Container image {im_ref} ({pkg_c}@{ver_c}): {vid_c} [{sev_c}] fix available ({fix_c})",
+                                        evidence=f"digest={im_dig[:24]},scanner=trivy", recommendation=f"Rebuild or update {im_ref} with {pkg_c} >= {fix_c}",
+                                        fixability="fix_available", approval_required=True)
+                        else:
+                            rec["unfixed"] += 1
+                if rec["fixable"] > 0:
+                    rec["security_release_status"] = "fix_available_rebuild_needed"
+
+        # 2. Local grype
+        elif has_grype and im_ref != "unknown":
+            gdata = run_scanner_json(["grype", im_ref, "-o", "json", "-q"], timeout=15)
+            if isinstance(gdata, dict):
+                rec["scanner"] = "grype"
+                rec["sbom_source"] = "grype_image"
+                rec["status"] = "verified"
+                for m in (gdata.get("matches") or []):
+                    v = m.get("vulnerability") or {}
+                    art = m.get("artifact") or {}
+                    vid_c = str(v.get("id") or "")
+                    sev_c = str(v.get("severity") or "UNKNOWN").upper()
+                    fix_vers = (v.get("fix") or {}).get("versions") or []
+                    if fix_vers:
+                        rec["fixable"] += 1
+                        lvl_c = "FAIL" if sev_c in ("CRITICAL", "HIGH") else ("WARN" if sev_c == "MEDIUM" else "INFO")
+                        add_finding(lvl_c, f"cve.container.fixable.{vid_c.lower()}.{img_slug}", im_ref,
+                                    f"Container image {im_ref} ({art.get('name', '?')}@{art.get('version', '?')}): {vid_c} [{sev_c}] fix available ({fix_vers[0]})",
+                                    evidence=f"digest={im_dig[:24]},scanner=grype", recommendation=f"Update {im_ref} to pick up {fix_vers[0]}",
+                                    fixability="fix_available", approval_required=True)
+                    else:
+                        rec["unfixed"] += 1
+                if rec["fixable"] > 0:
+                    rec["security_release_status"] = "fix_available_rebuild_needed"
+
+        # 3. Local syft SBOM + api.osv.dev
+        elif has_syft and im_ref != "unknown":
+            sdata = run_scanner_json(["syft", im_ref, "-o", "cyclonedx-json", "-q"], timeout=15)
+            if isinstance(sdata, dict):
+                rec["sbom_source"] = "syft_cyclonedx"
+                c_items = []
+                for comp in (sdata.get("components") or [])[:250]:
+                    purl = str(comp.get("purl") or "")
+                    nm = str(comp.get("name") or "")
+                    vr = str(comp.get("version") or "")
+                    eco_c = ""
+                    if purl.startswith("pkg:npm/"):
+                        eco_c = "npm"
+                    elif purl.startswith("pkg:pypi/"):
+                        eco_c = "PyPI"
+                    elif purl.startswith("pkg:golang/"):
+                        eco_c = "Go"
+                    elif purl.startswith("pkg:cargo/"):
+                        eco_c = "crates.io"
+                    if eco_c and nm and vr:
+                        c_items.append((eco_c, nm, vr))
+                if c_items:
+                    try:
+                        cvm = query_osv_batch(c_items)
+                        rec["scanner"] = "syft+osv"
+                        rec["packages_queried"] = len(c_items)
+                        rec["status"] = "verified"
+                        triage_container_osv(
+                            cvm, rec, im_ref, im_dig, img_slug, "", "syft+osv",
+                            details, add_finding, add_partial,
+                            kev_lookup=kev_map, epss_lookup=epss_map, detail_fetcher=fetch_detail,
+                        )
+                    except Exception:
+                        add_partial("container_cve", "osv_query_failed", f"syft+osv query failed for {im_ref}")
+
+        # 4. Built-in read-only /proc/<pid>/root package DB extraction + api.osv.dev
+        elif is_root_proc and ent["state_pids"]:
+            pid = ent["state_pids"][0]
+            proot = f"/proc/{pid}/root"
+            osr_path = os.path.join(proot, "etc/os-release")
+            if os.path.isfile(osr_path) and os.access(osr_path, os.R_OK):
+                eco_c = map_os_release_to_osv(safe_read_lockfile(osr_path, 8192))
+                c_pkgs = []
+                if eco_c:
+                    dpkg_p = os.path.join(proot, "var/lib/dpkg/status")
+                    apk_p = os.path.join(proot, "lib/apk/db/installed")
+                    if os.path.isfile(dpkg_p) and os.access(dpkg_p, os.R_OK):
+                        c_pkgs = parse_dpkg_status(safe_read_lockfile(dpkg_p, 2 * 1024 * 1024))
+                        rec["sbom_source"] = "proc_rootfs_dpkg"
+                    elif os.path.isfile(apk_p) and os.access(apk_p, os.R_OK):
+                        c_pkgs = parse_apk_installed(safe_read_lockfile(apk_p, 2 * 1024 * 1024))
+                        rec["sbom_source"] = "proc_rootfs_apk"
+                if eco_c and c_pkgs:
+                    rec["ecosystem"] = eco_c
+                    sel_c = [(eco_c, n, v) for n, v in c_pkgs[:200]]
+                    try:
+                        cvm = query_osv_batch(sel_c)
+                        rec["scanner"] = "rootfs_osv"
+                        rec["packages_queried"] = len(sel_c)
+                        rec["status"] = "verified"
+                        triage_container_osv(
+                            cvm, rec, im_ref, im_dig, img_slug, eco_c, "rootfs_osv",
+                            details, add_finding, add_partial,
+                            kev_lookup=kev_map, epss_lookup=epss_map, detail_fetcher=fetch_detail,
+                        )
+                    except Exception:
+                        set_alarm(0)
+                        add_partial("container_cve", "osv_query_failed", f"rootfs OSV query failed for {im_ref}")
+                else:
+                    add_partial("container_cve", "unsupported_image_os", f"Could not extract supported package DB from {im_ref}")
+            else:
+                add_partial("container_cve", "unreadable_rootfs", f"/proc/{pid}/root/etc/os-release unreadable for {im_ref}")
+        else:
+            reason_c = "requires_root" if (not is_root_proc and ent["state_pids"]) else ("stopped_container_no_scanner" if not ent["state_pids"] else "no_scanner_available")
+            add_partial("container_cve", reason_c, f"Container image {im_ref} ({im_dig[:24]}) not scanned (no local trivy/grype/syft and rootfs unavailable)")
+
+        if rec["status"] == "verified":
+            verified_imgs += 1
+        summary["container_images"].append(rec)
+
+    if verified_imgs == len(summary["container_images"]) and summary["container_images"]:
+        container_cov = "verified"
+    else:
+        container_cov = "partial"
+
+finish(summary, container_cov=container_cov)

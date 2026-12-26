@@ -62,6 +62,10 @@ ssh root@<host> 'tr -d "\r" | bash -s' < audit.sh
 ./audit.sh --check-cves                                           # query OSV for unpatched distro and lockfile CVEs
 ./audit.sh --check-cves --check-kev-epss --cve-max-packages 0     # add CISA KEV/EPSS, scan all packages
 ./audit.sh --probe-origin <origin-ip>                             # run from outside the CDN to test direct 80/443 bypass
+./audit.sh --probe-http https://example.invalid                   # opt-in scoped HTTP/TLS/header/cookie check
+./audit.sh --probe-dns example.invalid                            # opt-in scoped DNS CAA/DNSSEC/CNAME check
+./audit.sh --backup-evidence backup-evidence.json                 # attest remote backup age, restore test, and ops metadata
+./audit.sh --verify-backup-archive /path/to/backup.tar.gz         # opt-in isolated restore test in a temporary 0700 dir
 ```
 
 </details>
@@ -136,7 +140,7 @@ Or copy `skills/server-audit/` into `.agents/skills/` (workspace), `~/.gemini/co
 
 ## Development and tests
 
-Editable source lives directly in `skills/server-audit/scripts/` (`audit.sh`, `core.sh`, `helpers_py.sh`, `checks/*.sh`, `report.sh`, and `py/*.py`). Root `audit.sh` is a 4-line launcher. Standalone single-file bundles are built for GitHub Releases with `scripts/build.sh` (into gitignored `dist/`):
+Editable source lives directly in `skills/server-audit/scripts/` (`audit.sh`, `core.sh`, `helpers_py.sh`, `checks/*.sh`, `report.sh`, and `py/*.py`). Root `audit.sh` is a 4-line launcher. Optional scheduling templates and synthetic samples live under `examples/` (never installed automatically). See [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md). Standalone single-file bundles are built for GitHub Releases with `scripts/build.sh` (into gitignored `dist/`):
 
 ```bash
 bash tests/test_audit.sh --smoke              # syntax, hygiene, unit tests, release bundle + smoke tests

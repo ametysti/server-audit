@@ -230,6 +230,15 @@ EOF
                             dotfiles_unblocked)
                                 warn "Nginx configures a document root without a dotfile deny rule (e.g. location ~ /\\. { deny all; })" "proxy.nginx.dotfiles_unblocked" "nginx" "Add a rule denying requests to hidden dotfiles (allowing /.well-known/ if needed)" "manual" "true"
                                 ;;
+                            admin_metrics_exposed)
+                                warn "Nginx admin/metrics endpoint (${_nm_detail}) lacks auth or loopback restriction" "proxy.nginx.admin_metrics_exposed" "nginx" "Restrict ${_nm_detail} with auth_basic/auth_request or allow 127.0.0.1; deny all;" "manual" "true"
+                                ;;
+                            missing_hsts)
+                                info "Nginx TLS config lacks Strict-Transport-Security (HSTS) header" "proxy.nginx.missing_hsts" "nginx" "Add Strict-Transport-Security header once HTTPS is verified for all subdomains" "manual" "true"
+                                ;;
+                            missing_csp)
+                                info "Nginx TLS config lacks Content-Security-Policy (CSP) header" "proxy.nginx.missing_csp" "nginx" "Add an appropriate Content-Security-Policy header tested in Report-Only mode first" "manual" "true"
+                                ;;
                         esac
                     done <<< "$NGINX_MISTAKES"
                 fi
@@ -430,5 +439,20 @@ EOF
                 warn "Let's Encrypt certificates present but no active certbot/acme renewal timer or cron detected"
             fi
         fi
+
+        # Basic local cert SAN/CN check against Let's Encrypt directory domain names
+        for le_cert in /etc/letsencrypt/live/*/fullchain.pem; do
+            [[ -r "$le_cert" ]] || continue
+            le_dir="$(dirname "$le_cert")"
+            le_dom="$(basename "$le_dir")"
+            [[ "$le_dom" == "README" || -z "$le_dom" ]] && continue
+            le_sans="$(openssl x509 -in "$le_cert" -noout -ext subjectAltName -subject 2>/dev/null || true)"
+            if [[ -n "$le_sans" ]]; then
+                le_parent="*.${le_dom#*.}"
+                if ! grep -qiF "$le_dom" <<< "$le_sans" && ! grep -qiF "$le_parent" <<< "$le_sans"; then
+                    warn "TLS certificate SAN/subject does not appear to match Let's Encrypt domain ${le_dom}: ${le_cert}" "tls_certs.hostname_mismatch" "$le_cert" "Reissue or verify certificate domain coverage for ${le_dom}" "manual" "true"
+                fi
+            fi
+        done
     fi
 }

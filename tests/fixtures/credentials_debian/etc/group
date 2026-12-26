@@ -1,0 +1,2 @@
+sudo:x:27:alice,svcuser
+docker:x:999:bob

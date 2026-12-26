@@ -58,6 +58,11 @@ PY_MODULES=(
     "tailscale_parse.py"
     "discovery.py"
     "cve.py"
+    "credentials_check.py"
+    "audit_fim_log_check.py"
+    "backup_rollback_check.py"
+    "net_probes.py"
+    "upstream_check.py"
     "report.py"
 )
 

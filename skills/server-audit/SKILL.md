@@ -39,6 +39,10 @@ description: Read-only Linux security, database, and post-quantum audit using au
 ./audit.sh --check-cves                                          # + OSV CVE scan with service context
 ./audit.sh --check-cves --check-kev-epss --cve-max-packages 0    # + KEV/EPSS enrichment, no package cap
 ./audit.sh --probe-origin <origin-ip>                            # test direct HTTP/HTTPS bypass (from outside CDN)
+./audit.sh --probe-http https://example.invalid                  # opt-in scoped HTTP/TLS/header/cookie check
+./audit.sh --probe-dns example.invalid                           # opt-in scoped DNS CAA/DNSSEC/CNAME check
+./audit.sh --backup-evidence backup-evidence.json                # attest remote backup age, restore test, ops metadata
+./audit.sh --verify-backup-archive /path/to/backup.tar.gz        # isolated restore test (0700 temp dir, no content dump)
 sudo ./audit.sh --fix                                            # safe fixes only (needs approval)
 tar cz -C skills/server-audit/scripts . | ssh root@<host> 'd=$(mktemp -d); trap "rm -rf \"$d\"" EXIT; tar xz -C "$d" && bash "$d/audit.sh"'                # remote multi-file, cleans up on exit
 tar cz -C skills/server-audit/scripts . | ssh root@<host> 'd=$(mktemp -d); trap "rm -rf \"$d\"" EXIT; tar xz -C "$d" && bash "$d/audit.sh" --format json'
@@ -59,7 +63,7 @@ For each discovered service:
 7. Recommend fixes with verification and rollback steps, but apply nothing without operator approval.
 
 ## Structured output, state, exceptions, and partial coverage
-- Consume `--format json` (`schema_version`, `result`, `exit_code`, `summary`, `inventory`, `findings`, `exceptions`, `changes`, `cve_summary`, `skipped_checks`, `partial_coverage`) for triage and automation.
+- Consume `--format json` (`schema_version`, `result`, `exit_code`, `summary`, `coverage`, `inventory`, `findings`, `exceptions`, `changes`, `cve_summary`, `backup_evidence`, `rollback_readiness`, `audit_fim`, `upstream_summary`, `http_tls_dns`, `provider_boundary_checklist`, `skipped_checks`, `partial_coverage`) for triage and automation.
 - Report `partial_coverage` and `skipped_checks` explicitly: distinguish what was checked, skipped (for example non-root permissions), unsupported (for example unmapped OS ecosystem), timed out, capped (packages omitted by `--cve-max-packages`), or unverified (such as cloud/provider security groups or external check paths when not probed).
 - In `--changes-only` mode with `--state-file`, unchanged findings stay suppressed until a material change occurs (new finding, severity increase, newly available fix, KEV confirmation, exposure change, exception expiry/invalidation, or `--reminder-days` elapsing).
 - Review `exceptions.accepted` (must remain visible in reports), `exceptions.expired`, and `exceptions.invalidated`. Expired or invalidated exceptions alert again and require re-approval or remediation.

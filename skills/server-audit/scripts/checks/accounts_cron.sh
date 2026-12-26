@@ -286,4 +286,8 @@ run_accounts_checks() {
         record_skipped "accounts_and_permissions" "requires root privileges"
         record_partial "accounts_and_permissions" "requires_root" "run as root to inspect /etc/shadow, sudoers, SSH private keys, web-root secrets, and temp SUID files"
     fi
+
+    if [[ "$HAS_PYTHON3" == "true" ]]; then
+        run_credentials_audit
+    fi
 }

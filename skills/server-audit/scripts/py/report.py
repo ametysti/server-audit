@@ -28,7 +28,8 @@ except ValueError:
 PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S)
 URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
 BEARER_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)[A-Za-z0-9._~+/=-]+", re.I)
-KV_SECRET_RE = re.compile(r"(\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?secret|client[_-]?secret|private[_-]?key|webhook[_-]?secret|requirepass)\b\s*[:=]\s*['\"]?)([^\s'\",;]{4,})", re.I)
+KV_SECRET_RE = re.compile(r"(\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?secret|client[_-]?secret|private[_-]?key|webhook[_-]?secret|requirepass|aws[_-]?secret[_-]?access[_-]?key|aws[_-]?session[_-]?token)\b\s*[:=]\s*['\"]?)([^\s'\",;]{4,})", re.I)
+SET_COOKIE_RE = re.compile(r"(Set-Cookie\s*:\s*[^=;\s]+=)([^;\r\n]+)", re.I)
 TOKEN_PREFIX_RE = re.compile(r"\b(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b")
 HASH_RE = re.compile(r"(\$[156y]\$[A-Za-z0-9./=+$_-]{12,}|\$2[aby]\$\d{2}\$[A-Za-z0-9./]{40,}|\$argon2[id]{0,2}\$[A-Za-z0-9./=+$_,-]{16,}|SCRAM-SHA-(?:256|512)\$[A-Za-z0-9:/=+$,_-]{16,})")
 
@@ -38,6 +39,7 @@ def redact_str(s):
     s = PEM_RE.sub("[REDACTED_PRIVATE_KEY]", s)
     s = URL_CRED_RE.sub(r"\1[REDACTED]@", s)
     s = BEARER_RE.sub(r"\1[REDACTED]", s)
+    s = SET_COOKIE_RE.sub(r"\1[REDACTED]", s)
     s = KV_SECRET_RE.sub(r"\1[REDACTED]", s)
     s = TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", s)
     s = HASH_RE.sub("[REDACTED_HASH]", s)
@@ -52,7 +54,7 @@ def redact_obj(obj):
         out = {}
         for k, v in obj.items():
             ks = str(k)
-            if ks.lower() in ("password", "passwd", "secret", "token", "api_key", "private_key", "connection_string"):
+            if ks.lower() in ("password", "passwd", "secret", "token", "api_key", "private_key", "connection_string", "aws_secret_access_key", "aws_session_token", "cookie_value"):
                 out[ks] = "[REDACTED]"
             else:
                 out[ks] = redact_obj(v)
@@ -154,6 +156,31 @@ if cve_raw:
     except ValueError:
         cve_data = {}
 
+def load_json_section(name):
+    raw_s = sec.get(name, "").strip()
+    if not raw_s:
+        return {}
+    try:
+        val = json.loads(raw_s)
+        return val if isinstance(val, dict) else {}
+    except ValueError:
+        return {}
+
+cred_data = load_json_section("CREDENTIALS")
+audit_fim_data = load_json_section("AUDIT_FIM")
+backup_rb_data = load_json_section("BACKUP_ROLLBACK")
+upstream_data = load_json_section("UPSTREAM")
+net_probe_data = load_json_section("NET_PROBES")
+provider_data = load_json_section("PROVIDER_BOUNDARY")
+optional_modules = [
+    ("credentials", cred_data),
+    ("audit_fim", audit_fim_data),
+    ("backup_rollback", backup_rb_data),
+    ("upstream", upstream_data),
+    ("net_probes", net_probe_data),
+    ("provider_boundary", provider_data),
+]
+
 # Collect skipped checks and partial coverage
 skipped = []
 seen_skip = set()
@@ -186,6 +213,10 @@ for p in (inventory.get("partial_coverage") or []):
 for p in (cve_data.get("partial_coverage") or []):
     if isinstance(p, dict):
         add_part(p.get("area", "cve"), p.get("reason", "unknown"), p.get("detail", ""))
+for mod_name, mod_obj in optional_modules:
+    for p in (mod_obj.get("partial_coverage") or []):
+        if isinstance(p, dict):
+            add_part(p.get("area", mod_name), p.get("reason", "unknown"), p.get("detail", ""))
 
 # Collect findings from bash, inventory, and CVE engine
 findings = []
@@ -254,6 +285,23 @@ for f in (cve_data.get("findings") or []):
             f.get("approval_required", False),
             cve=f.get("cve"),
         )
+
+for mod_name, mod_obj in optional_modules:
+    for f in (mod_obj.get("findings") or []):
+        if isinstance(f, dict):
+            add_f(
+                f.get("level", "INFO"),
+                f.get("id", ""),
+                f.get("category", mod_name),
+                f.get("target", ""),
+                f.get("message", ""),
+                f.get("evidence", ""),
+                f.get("risk", ""),
+                f.get("recommendation", ""),
+                f.get("fixability", "manual"),
+                f.get("approval_required", False),
+                cve=f.get("cve"),
+            )
 
 # Deduplicate finding keys (preserve order, append index suffix if truly colliding)
 seen_keys = {}
@@ -384,6 +432,15 @@ changes = {
     "ssh_keys_removed": [],
     "firewall_changed": False,
     "proxy_configs_changed": [],
+    "file_capabilities_added": [],
+    "file_capabilities_removed": [],
+    "file_capabilities_changed": [],
+    "sensitive_acls_added": [],
+    "sensitive_acls_removed": [],
+    "sensitive_acls_changed": [],
+    "suid_sgid_added": [],
+    "suid_sgid_removed": [],
+    "sensitive_dir_perms_changed": [],
     "findings_new": [],
     "findings_changed": [],
     "findings_resolved": [],
@@ -506,6 +563,90 @@ if prev_state is not None:
         if prev_ph.get(pp) != cur_ph.get(pp):
             changes["proxy_configs_changed"].append(pp)
 
+    # Priority 9 state-diff tracking: capabilities, ACLs, SUID/SGID, sensitive dir perms
+    def emit_state_change_warn(fid, target, msg, ev):
+        rec = {
+            "id": fid,
+            "severity": "WARN",
+            "category": "integrity",
+            "target": target,
+            "message": msg,
+            "evidence": ev,
+            "risk": "Privilege-escalation or permission-boundary drift detected since previous state",
+            "recommendation": "Verify this change was operator-approved and investigate unexpected modifications",
+            "fixability": "manual",
+            "approval_required": True,
+            "status": "new",
+            "alert": True,
+            "alert_reason": "state_drift",
+            "first_seen": FINISHED_AT,
+            "last_seen": FINISHED_AT,
+        }
+        findings.append(rec)
+        changes["findings_new"].append(fid)
+
+    if "file_capabilities" in prev_hs and "file_capabilities" in cur_hs:
+        prev_caps = prev_hs.get("file_capabilities") or {}
+        cur_caps = cur_hs.get("file_capabilities") or {}
+        if isinstance(prev_caps, dict) and isinstance(cur_caps, dict):
+            changes["file_capabilities_added"] = sorted(set(cur_caps.keys()) - set(prev_caps.keys()))
+            changes["file_capabilities_removed"] = sorted(set(prev_caps.keys()) - set(cur_caps.keys()))
+            for fp in sorted(set(cur_caps.keys()) & set(prev_caps.keys())):
+                if cur_caps.get(fp) != prev_caps.get(fp):
+                    changes["file_capabilities_changed"].append({"path": fp, "from": prev_caps.get(fp), "to": cur_caps.get(fp)})
+            if changes["file_capabilities_added"] or changes["file_capabilities_changed"]:
+                emit_state_change_warn(
+                    "state.file_capability_changed",
+                    "file_capabilities",
+                    f"File capabilities changed since previous state (added={len(changes['file_capabilities_added'])}, changed={len(changes['file_capabilities_changed'])})",
+                    ",".join((changes["file_capabilities_added"] + [c["path"] for c in changes["file_capabilities_changed"]])[:10]),
+                )
+
+    if "sensitive_acls" in prev_hs and "sensitive_acls" in cur_hs:
+        prev_acls = prev_hs.get("sensitive_acls") or {}
+        cur_acls = cur_hs.get("sensitive_acls") or {}
+        if isinstance(prev_acls, dict) and isinstance(cur_acls, dict):
+            changes["sensitive_acls_added"] = sorted(set(cur_acls.keys()) - set(prev_acls.keys()))
+            changes["sensitive_acls_removed"] = sorted(set(prev_acls.keys()) - set(cur_acls.keys()))
+            for fp in sorted(set(cur_acls.keys()) & set(prev_acls.keys())):
+                if cur_acls.get(fp) != prev_acls.get(fp):
+                    changes["sensitive_acls_changed"].append(fp)
+            if changes["sensitive_acls_added"] or changes["sensitive_acls_changed"]:
+                emit_state_change_warn(
+                    "state.sensitive_acl_changed",
+                    "sensitive_acls",
+                    f"Sensitive file/directory ACLs changed since previous state (added={len(changes['sensitive_acls_added'])}, changed={len(changes['sensitive_acls_changed'])})",
+                    ",".join((changes["sensitive_acls_added"] + changes["sensitive_acls_changed"])[:10]),
+                )
+
+    if "suid_sgid_files" in prev_hs and "suid_sgid_files" in cur_hs:
+        prev_suid = set(prev_hs.get("suid_sgid_files") or [])
+        cur_suid = set(cur_hs.get("suid_sgid_files") or [])
+        changes["suid_sgid_added"] = sorted(cur_suid - prev_suid)
+        changes["suid_sgid_removed"] = sorted(prev_suid - cur_suid)
+        if changes["suid_sgid_added"]:
+            emit_state_change_warn(
+                "state.suid_sgid_added",
+                "suid_sgid_files",
+                f"New SUID/SGID file(s) detected since previous state (count={len(changes['suid_sgid_added'])})",
+                ",".join(changes["suid_sgid_added"][:10]),
+            )
+
+    if "sensitive_dir_perms" in prev_hs and "sensitive_dir_perms" in cur_hs:
+        prev_dp = prev_hs.get("sensitive_dir_perms") or {}
+        cur_dp = cur_hs.get("sensitive_dir_perms") or {}
+        if isinstance(prev_dp, dict) and isinstance(cur_dp, dict):
+            for dp in sorted(set(prev_dp.keys()) | set(cur_dp.keys())):
+                if prev_dp.get(dp) != cur_dp.get(dp):
+                    changes["sensitive_dir_perms_changed"].append({"path": dp, "from": prev_dp.get(dp, "absent"), "to": cur_dp.get(dp, "absent")})
+            if changes["sensitive_dir_perms_changed"]:
+                emit_state_change_warn(
+                    "state.sensitive_dir_perms_changed",
+                    "sensitive_dir_perms",
+                    f"Sensitive directory permission/owner changed since previous state (count={len(changes['sensitive_dir_perms_changed'])})",
+                    ",".join(c["path"] for c in changes["sensitive_dir_perms_changed"][:10]),
+                )
+
 # Strip internal _state_key before output
 for f in findings:
     f.pop("_state_key", None)
@@ -557,6 +698,50 @@ summary = {
     "partial": is_partial,
 }
 
+# Explicit area coverage map (verified | partial | unverified)
+coverage_map = {
+    "provider_boundary": "unverified",
+    "http_tls_dns": "unverified",
+    "auditd": "unverified",
+    "fim": "unverified",
+    "capabilities": "unverified",
+    "acls": "unverified",
+    "container_cves": "unverified",
+    "backups": "unverified",
+    "rollback": "unverified",
+    "upstream": "unverified",
+}
+inv_cov = inventory.get("coverage") or {}
+if isinstance(inv_cov, dict):
+    for k, v in inv_cov.items():
+        if v in ("verified", "partial", "unverified"):
+            coverage_map[k] = v
+cve_cov = cve_data.get("coverage") or {}
+if isinstance(cve_cov, dict):
+    for k, v in cve_cov.items():
+        if v in ("verified", "partial", "unverified"):
+            coverage_map[k] = v
+elif cve_data.get("cve_summary", {}).get("container_images"):
+    imgs = cve_data["cve_summary"]["container_images"]
+    if all(im.get("status") == "verified" for im in imgs if isinstance(im, dict)):
+        coverage_map["container_cves"] = "verified"
+    else:
+        coverage_map["container_cves"] = "partial"
+for _mn, _mo in optional_modules:
+    mc = _mo.get("coverage") or {}
+    if isinstance(mc, dict):
+        for k, v in mc.items():
+            if v in ("verified", "partial", "unverified"):
+                coverage_map[k] = v
+
+# Populate structured module metadata
+backup_meta = (backup_rb_data.get("meta") or {}).get("backup_evidence") or {}
+rollback_meta = (backup_rb_data.get("meta") or {}).get("rollback_readiness") or {}
+audit_fim_meta = audit_fim_data.get("meta") or {}
+upstream_meta = upstream_data.get("meta") or {}
+provider_meta = provider_data.get("meta") or {}
+net_probe_meta = net_probe_data.get("meta") or {}
+
 report = {
     "schema_version": SCHEMA_VERSION,
     "started_at": STARTED_AT,
@@ -581,14 +766,20 @@ report = {
         "skip_db": os.environ.get("SA_SKIP_DB", "false") == "true",
         "fix": os.environ.get("SA_DO_FIX", "false") == "true",
         "probe_origin": os.environ.get("SA_PROBE_ORIGIN", ""),
+        "probe_http_count": int(os.environ.get("SA_PROBE_HTTP_COUNT", "0") or 0),
+        "probe_dns_count": int(os.environ.get("SA_PROBE_DNS_COUNT", "0") or 0),
+        "backup_evidence": bool(os.environ.get("SA_BACKUP_EVIDENCE", "")),
+        "verify_backup_archive": bool(os.environ.get("SA_VERIFY_BACKUP_ARCHIVE", "")),
     },
     "result": result,
     "exit_code": exit_code,
     "summary": summary,
+    "coverage": coverage_map,
     "inventory": {
         "services": inventory.get("services") or [],
         "listeners": inventory.get("listeners") or [],
         "custom_binaries": inventory.get("custom_binaries") or [],
+        "container_images": inventory.get("container_images") or [],
         "deployment_definitions": inventory.get("deployment_definitions") or [],
         "language_artifacts_and_sboms": inventory.get("language_artifacts_and_sboms") or [],
         "schedules": inventory.get("schedules") or [],
@@ -602,6 +793,12 @@ report = {
     },
     "changes": changes,
     "cve_summary": cve_data.get("cve_summary") or {},
+    "backup_evidence": backup_meta,
+    "rollback_readiness": rollback_meta,
+    "audit_fim": audit_fim_meta,
+    "upstream_summary": upstream_meta,
+    "http_tls_dns": net_probe_meta,
+    "provider_boundary_checklist": provider_meta.get("checklist") or [],
     "skipped_checks": skipped,
     "partial_coverage": partial_reasons,
 }
@@ -699,8 +896,47 @@ def render_markdown(rep):
         lines.append(f"- Fixable: `{cs.get('fixable', 0)}` | Unfixed: `{cs.get('unfixed', 0)}` | Ignored: `{cs.get('ignored_count', 0)}` | Unscored: `{cs.get('unscored_count', 0)}` | KEV: `{cs.get('kev_matches', 0)}` | EPSS>=0.5: `{cs.get('epss_high_count', 0)}`")
         if cs.get("lockfiles_scanned", 0):
             lines.append(f"- Lockfiles scanned: `{cs.get('lockfiles_scanned', 0)}` | Lockfile pkgs queried: `{cs.get('lockfile_packages_queried', 0)}` (omitted: `{cs.get('lockfile_packages_omitted_by_cap', 0)}`) | Lockfile fixable/unfixed: `{cs.get('lockfile_fixable', 0)}` / `{cs.get('lockfile_unfixed', 0)}`")
+        cimgs = cs.get("container_images") or []
+        if cimgs:
+            lines.append(f"- Container images evaluated: `{len(cimgs)}`")
+            for ci in cimgs[:20]:
+                if isinstance(ci, dict):
+                    lines.append(f"  - `{ci.get('image')}` (`{str(ci.get('image_digest', 'unknown'))[:24]}`): status=`{ci.get('status')}`, scanner=`{ci.get('scanner')}`, fixable=`{ci.get('fixable', 0)}`, unfixed=`{ci.get('unfixed', 0)}`")
         if cs.get("coverage_note"):
             lines.append(f"- Coverage note: {cs['coverage_note']}")
+        lines.append("")
+
+    cov = rep.get("coverage") or {}
+    if cov:
+        lines.append("## Coverage Status")
+        lines.append("")
+        lines.append("| Area | Status |")
+        lines.append("| :--- | :--- |")
+        for ck in sorted(cov.keys()):
+            lines.append(f"| `{ck}` | `{cov[ck]}` |")
+        lines.append("")
+
+    be = rep.get("backup_evidence") or {}
+    if be:
+        lines.append("## Backup Evidence")
+        lines.append("")
+        lines.append(f"- Tools: `{', '.join(be.get('tools') or []) or 'none'}` | Remote snapshot age: `{be.get('remote_snapshot_age', 'unknown')}` | Local staging age: `{be.get('local_staging_age', 'unknown')}`")
+        lines.append(f"- Last restore test: `{be.get('last_restore_test_at', 'unknown')}` (`{be.get('last_restore_test_result', 'unknown')}`)")
+        lines.append("")
+
+    rb = rep.get("rollback_readiness") or {}
+    if rb:
+        lines.append("## Rollback Readiness")
+        lines.append("")
+        lines.append(f"- Stateful services: `{rb.get('stateful_services_count', 0)}` | Unpinned containers: `{rb.get('unpinned_containers', 0)}` | Missing healthcheck: `{rb.get('missing_healthchecks', 0)}` | Missing pre-update snapshot: `{rb.get('missing_pre_update_snapshots', 0)}`")
+        lines.append("")
+
+    pbc = rep.get("provider_boundary_checklist") or []
+    if pbc:
+        lines.append("## Provider Boundary Manual Checklist")
+        lines.append("")
+        for item in pbc:
+            lines.append(f"- [ ] {item}")
         lines.append("")
 
     ch = rep["changes"]
@@ -710,6 +946,7 @@ def render_markdown(rep):
         lines.append(f"- Added services: {len(ch['services_added'])} | Removed: {len(ch['services_removed'])} | Version changes: {len(ch['service_versions_changed'])} | Digest changes: {len(ch['container_digests_changed'])}")
         lines.append(f"- Custom binary hash changes: {len(ch['custom_binary_hashes_changed'])} | Listeners +/-: {len(ch['listeners_added'])}/{len(ch['listeners_removed'])}")
         lines.append(f"- Users +/-: {len(ch['users_added'])}/{len(ch['users_removed'])} | Sudo changed: {ch['sudo_changed']} | Firewall changed: {ch['firewall_changed']} | SSH keys +/-: {len(ch['ssh_keys_added'])}/{len(ch['ssh_keys_removed'])}")
+        lines.append(f"- Capabilities +/-/chg: {len(ch['file_capabilities_added'])}/{len(ch['file_capabilities_removed'])}/{len(ch['file_capabilities_changed'])} | ACLs +/-/chg: {len(ch['sensitive_acls_added'])}/{len(ch['sensitive_acls_removed'])}/{len(ch['sensitive_acls_changed'])} | SUID/SGID +/-: {len(ch['suid_sgid_added'])}/{len(ch['suid_sgid_removed'])} | Dir perms chg: {len(ch['sensitive_dir_perms_changed'])}")
         lines.append(f"- Findings new/changed/resolved: {len(ch['findings_new'])}/{len(ch['findings_changed'])}/{len(ch['findings_resolved'])}")
         lines.append("")
 
@@ -761,6 +998,23 @@ def render_text(rep):
         )
         if cs.get("coverage_note"):
             out.append(f"[INFO] {cs['coverage_note']}")
+        cimgs = cs.get("container_images") or []
+        if cimgs:
+            v_cnt = sum(1 for ci in cimgs if isinstance(ci, dict) and ci.get("status") == "verified")
+            out.append(f"[INFO] Container image CVE coverage: {v_cnt}/{len(cimgs)} verified")
+
+    cov = rep.get("coverage") or {}
+    if cov:
+        cov_s = ", ".join(f"{k}={cov[k]}" for k in sorted(cov.keys()))
+        out.append(f"[INFO] Coverage: {cov_s}")
+
+    be = rep.get("backup_evidence") or {}
+    if be:
+        out.append(f"[INFO] Backup evidence: remote_age={be.get('remote_snapshot_age', 'unknown')}, local_staging_age={be.get('local_staging_age', 'unknown')}, restore_test={be.get('last_restore_test_result', 'unknown')}")
+
+    rb = rep.get("rollback_readiness") or {}
+    if rb:
+        out.append(f"[INFO] Rollback readiness: stateful={rb.get('stateful_services_count', 0)}, unpinned={rb.get('unpinned_containers', 0)}, no_healthcheck={rb.get('missing_healthchecks', 0)}, no_pre_update_snap={rb.get('missing_pre_update_snapshots', 0)}")
 
     ch = rep["changes"]
     if ch.get("compared_to") != "none":
@@ -768,7 +1022,10 @@ def render_text(rep):
             f"[INFO] State diff ({ch['compared_to']}): services +{len(ch['services_added'])}/-{len(ch['services_removed'])}, "
             f"listeners +{len(ch['listeners_added'])}/-{len(ch['listeners_removed'])}, "
             f"findings new={len(ch['findings_new'])} changed={len(ch['findings_changed'])} resolved={len(ch['findings_resolved'])}, "
-            f"bin_hash_chg={len(ch['custom_binary_hashes_changed'])}, digest_chg={len(ch['container_digests_changed'])}"
+            f"bin_hash_chg={len(ch['custom_binary_hashes_changed'])}, digest_chg={len(ch['container_digests_changed'])}, "
+            f"cap_chg={len(ch['file_capabilities_added']) + len(ch['file_capabilities_changed'])}, "
+            f"acl_chg={len(ch['sensitive_acls_added']) + len(ch['sensitive_acls_changed'])}, "
+            f"suid_add={len(ch['suid_sgid_added'])}, dir_perm_chg={len(ch['sensitive_dir_perms_changed'])}"
         )
 
     if rep["exceptions"]["accepted"] or rep["exceptions"]["expired"] or rep["exceptions"]["invalidated"]:

@@ -12,7 +12,7 @@ jobs:
   lint-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Lint shell scripts with ShellCheck
         run: |
           mapfile -t sh_files < <(find audit.sh scripts/build.sh tests/test_audit.sh skills/server-audit/scripts -type f -name '*.sh' | sort)
@@ -33,7 +33,7 @@ jobs:
           - rockylinux:9
           - fedora:latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Pull ${{ matrix.image }}
         run: docker pull "${{ matrix.image }}"
       - name: Build standalone release bundle

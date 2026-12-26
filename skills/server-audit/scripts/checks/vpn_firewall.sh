@@ -528,4 +528,39 @@ run_vpn_firewall_checks() {
     if [[ "$HAS_TAILSCALE" == "true" && "$FW_DEFAULT_DROP" == "true" && "$FW_PUBLIC_SSH" == "false" ]]; then
         SSH_TAILSCALE_ONLY="true"
     fi
+
+    # Priority 11: Egress / outbound firewall policy (read-only; never treats normal traffic as suspicious)
+    if [[ "$IS_ROOT" == "true" && "$FW_PRIMARY" != "none" ]]; then
+        FW_EGRESS_RESTRICTED="false"
+        if [[ "$FW_NFT_ACTIVE" == "true" && -n "${NFT_RULESET:-}" ]]; then
+            if grep -qE 'hook output .*policy (drop|reject);' <<< "$NFT_RULESET"; then
+                FW_EGRESS_RESTRICTED="true"
+            fi
+        elif [[ "$FW_UFW_ACTIVE" == "true" && -n "${UFW_OUT:-}" ]]; then
+            if grep -qiE '^Default: (deny|reject) \(outgoing\)' <<< "$UFW_OUT"; then
+                FW_EGRESS_RESTRICTED="true"
+            fi
+        elif [[ "$FW_IPT_ACTIVE" == "true" ]]; then
+            IPT_OUT_POL="$(iptables -S OUTPUT 2>/dev/null || true)"
+            if grep -qE '^-P OUTPUT (DROP|REJECT)$' <<< "$IPT_OUT_POL"; then
+                FW_EGRESS_RESTRICTED="true"
+            fi
+        fi
+        if [[ "$FW_EGRESS_RESTRICTED" == "true" ]]; then
+            pass "Host firewall enforces default-deny/restricted egress policy" "firewall.egress_restricted" "firewall"
+        else
+            info "Host firewall allows unrestricted outbound egress by default (normal for package/DNS/NTP/backup traffic; restrict if high-sensitivity host)" "firewall.egress_unrestricted" "firewall"
+        fi
+    fi
+
+    # Priority 7: Provider boundary verification (always unverified without approved provider API)
+    PROVIDER_VENDOR="unknown"
+    if [[ -r /sys/class/dmi/id/sys_vendor ]]; then
+        PROVIDER_VENDOR="$(head -n 1 /sys/class/dmi/id/sys_vendor 2>/dev/null | tr -d '\r\n' || echo unknown)"
+    fi
+    info "Provider/cloud boundary firewall rules are unverified without approved provider API access (vendor_hint=${PROVIDER_VENDOR}); review manual checklist" "firewall.provider_boundary_unverified" "provider_boundary"
+    if [[ "$FW_PRIMARY" == "none" ]]; then
+        record_partial "provider_boundary" "unverified_no_host_firewall" "No active host firewall and provider security groups cannot be verified without API access"
+    fi
+    PROVIDER_BOUNDARY_JSON='{"findings":[],"partial_coverage":[],"coverage":{"provider_boundary":"unverified"},"meta":{"checklist":["Confirm provider firewall/security group default inbound policy is deny/drop","Verify SSH source ranges match operator VPN/bastion only (no unintended 0.0.0.0/0 or ::/0)","Verify HTTP/HTTPS 80/443 source ranges match CDN/LB ranges when origin is fronted","Confirm outbound/egress rules and stateless vs stateful behavior (ephemeral return ports)","Review provider firewall change audit log and alert on drift","Confirm provider API keys are never stored on the host or in audit reports"]}}'
 }

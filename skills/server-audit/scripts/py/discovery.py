@@ -583,16 +583,42 @@ def collect_containers(runtime, owner_label, run_prefix=None, env=None, cwd=None
             "log_driver": str(log_obj.get("Type") or "unknown"),
             "owning_unit": owning_unit or "",
             "deployment_definition": deploy_path or "",
+            "state_pid": int(st.get("Pid") or 0) if str(st.get("Pid") or "").isdigit() else 0,
+            "working_dir": str(cfg.get("WorkingDir") or ""),
         })
     return results
 
+def collect_container_images(runtime, owner_label, run_prefix=None, env=None, cwd=None):
+    base = list(run_prefix or []) + [runtime]
+    rc, out, _ = run_cmd(base + ["images", "--no-trunc", "--format", "{{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.Digest}}\t{{.CreatedAt}}"], timeout=10, env=env, cwd=cwd)
+    if rc != 0 or not out.strip():
+        return []
+    imgs = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        imgs.append({
+            "runtime": runtime,
+            "runtime_owner": owner_label,
+            "repository": parts[0].strip(),
+            "tag": parts[1].strip(),
+            "id": parts[2].strip()[:64],
+            "digest": parts[3].strip() if len(parts) >= 4 else "unknown",
+            "created": parts[4].strip() if len(parts) >= 5 else "unknown",
+        })
+    return imgs[:120]
+
 containers = []
+container_images = []
 if shutil.which("docker"):
     rc_d, _, _ = run_cmd(["systemctl", "is-active", "--quiet", "docker"], timeout=5)
     if rc_d == 0 or os.path.exists("/var/run/docker.sock"):
         containers.extend(collect_containers("docker", "root"))
+        container_images.extend(collect_container_images("docker", "root"))
 if shutil.which("podman"):
     containers.extend(collect_containers("podman", "root"))
+    container_images.extend(collect_container_images("podman", "root"))
     if IS_ROOT and shutil.which("runuser"):
         for udir in sorted(glob.glob("/run/user/*")):
             bn = os.path.basename(udir)
@@ -607,6 +633,7 @@ if shutil.which("podman"):
             except KeyError:
                 pass
             containers.extend(collect_containers("podman", uname, ["runuser", "-u", uname, "--"], uenv, cwd="/"))
+            container_images.extend(collect_container_images("podman", uname, ["runuser", "-u", uname, "--"], uenv, cwd="/"))
     elif not IS_ROOT:
         other_users = [os.path.basename(p) for p in glob.glob("/run/user/*") if os.path.basename(p).isdigit() and int(os.path.basename(p)) != os.getuid() and int(os.path.basename(p)) > 0]
         if other_users:
@@ -806,7 +833,7 @@ for u in systemd_units:
     if ep and ep != "unknown" and os.path.isfile(ep):
         exec_candidates.add(ep)
     fp = u.get("fragment_path", "")
-    if fp and fp.startswith(("/usr/lib/systemd/system/", "/lib/systemd/system/")) and os.path.isfile(fp):
+    if fp and fp.startswith(("/usr/lib/systemd/system/", "/lib/systemd/system/", "/usr/lib/systemd/user/", "/lib/systemd/user/")) and os.path.isfile(fp):
         unit_frag_candidates.add(fp)
 
 pkg_owner_map = {}  # path -> {"package": name, "version": ver, "manager": mgr}
@@ -1184,6 +1211,8 @@ for c in containers:
             "restart_policy": c["restart_policy"],
             "resource_limits": c["resource_limits"],
             "deployment_definition": c["deployment_definition"] or "unknown",
+            "state_pid": c.get("state_pid", 0),
+            "working_dir": c.get("working_dir", ""),
         },
         "binary": None,
         "unit": u["id"] if u else "none",
@@ -1665,10 +1694,159 @@ if IS_ROOT:
         if parts_fw:
             fw_hash = hashlib.sha256("\n".join(parts_fw).encode("utf-8")).hexdigest()
 
+# 12. Priority 9: File capabilities, sensitive ACLs, SUID/SGID, and sensitive dir permissions
+DANGEROUS_FILE_CAPS = {
+    "cap_sys_admin", "cap_sys_module", "cap_sys_ptrace", "cap_dac_override",
+    "cap_dac_read_search", "cap_setuid", "cap_setgid",
+}
+CAP_SEARCH_DIRS = ["/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin", "/opt"]
+SENSITIVE_ACL_TARGETS = [
+    "/etc/shadow", "/etc/gshadow", "/etc/passwd", "/etc/sudoers", "/etc/sudoers.d",
+    "/etc/ssh", "/etc/ssh/sshd_config", "/root", "/root/.ssh",
+    "/etc/systemd/system", "/etc/cron.d", "/etc/nftables.conf",
+    "/etc/ssl/private", "/etc/letsencrypt/archive",
+]
+SENSITIVE_DIR_PERM_TARGETS = [
+    "/etc/ssh", "/etc/sudoers.d", "/etc/systemd/system", "/etc/cron.d",
+    "/etc/ssl/private", "/etc/letsencrypt/archive", "/root", "/root/.ssh",
+    "/etc/audit", "/var/log/audit", "/var/lib/aide",
+]
+
+dedup_search_dirs = []
+seen_real_dirs = set()
+for d in CAP_SEARCH_DIRS:
+    if os.path.isdir(d):
+        rp = os.path.realpath(d)
+        if rp not in seen_real_dirs:
+            seen_real_dirs.add(rp)
+            dedup_search_dirs.append(d)
+
+file_capabilities = {}
+cap_coverage = "unverified"
+if shutil.which("getcap"):
+    cap_ok = False
+    dangerous_cap_hits = []
+    for sd in dedup_search_dirs:
+        rc_c, out_c, _ = run_cmd(["getcap", "-r", sd], timeout=12)
+        if rc_c in (0, 1):
+            cap_ok = True
+            for raw in out_c.splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                if " = " in line:
+                    fpath, capval = line.split(" = ", 1)
+                elif " " in line:
+                    fpath, capval = line.split(None, 1)
+                else:
+                    continue
+                fpath = fpath.strip()
+                capval = capval.strip()
+                file_capabilities[fpath] = capval
+                low_cap = capval.lower()
+                is_custom = fpath not in pkg_owner_map and (fpath.startswith(("/usr/local/", "/opt/")) or "+ep" in low_cap)
+                if is_custom and any(dc in low_cap for dc in DANGEROUS_FILE_CAPS):
+                    dangerous_cap_hits.append(f"{fpath}({capval})")
+    if cap_ok:
+        cap_coverage = "verified"
+    else:
+        cap_coverage = "partial"
+        add_partial("capabilities", "command_failed", "getcap returned errors on searched directories")
+    if dangerous_cap_hits:
+        add_finding("WARN", "accounts.file_cap_dangerous", "file_capabilities",
+                    f"Custom or unpackaged binary has elevated Linux file capabilities: {', '.join(sorted(set(dangerous_cap_hits))[:8])}",
+                    evidence=",".join(sorted(set(dangerous_cap_hits))[:8]),
+                    risk="Elevated file capabilities can allow privilege escalation",
+                    recommendation="Verify capability necessity and remove unused capabilities with setcap -r",
+                    fixability="manual", approval_required=True)
+else:
+    cap_coverage = "partial"
+    add_partial("capabilities", "missing_tool", "getcap not installed; file capability inventory unavailable")
+
+sensitive_acls = {}
+acl_coverage = "unverified"
+if shutil.which("getfacl"):
+    acl_checked = 0
+    acl_unreadable = 0
+    extra_acl_hits = []
+    for target in SENSITIVE_ACL_TARGETS:
+        if not os.path.exists(target):
+            continue
+        if not os.access(target, os.R_OK):
+            acl_unreadable += 1
+            continue
+        rc_a, out_a, _ = run_cmd(["getfacl", "-p", "-c", "--skip-base", target], timeout=5)
+        if rc_a == 0:
+            acl_checked += 1
+            cleaned = [ln.strip() for ln in out_a.splitlines() if ln.strip() and not ln.startswith("#")]
+            if cleaned:
+                sensitive_acls[target] = sorted(set(cleaned))
+                if target in ("/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d", "/etc/ssh", "/etc/ssh/sshd_config", "/root/.ssh", "/etc/ssl/private"):
+                    extra_acl_hits.append(target)
+    if acl_checked > 0 and acl_unreadable == 0:
+        acl_coverage = "verified"
+    elif acl_checked > 0:
+        acl_coverage = "partial"
+        add_partial("acls", "requires_root", f"{acl_unreadable} sensitive ACL target(s) unreadable in current context")
+    else:
+        acl_coverage = "partial"
+        add_partial("acls", "requires_root", "No sensitive ACL targets readable in current context")
+    if extra_acl_hits:
+        add_finding("WARN", "accounts.sensitive_acl_present", "sensitive_acls",
+                    f"Extended POSIX ACL entries present on sensitive path(s): {', '.join(sorted(set(extra_acl_hits)))}",
+                    risk="Extended ACLs can bypass standard Unix permission checks",
+                    recommendation="Review ACL grants with getfacl and remove unnecessary entries",
+                    fixability="manual", approval_required=True)
+else:
+    acl_coverage = "partial"
+    add_partial("acls", "missing_tool", "getfacl not installed; ACL inventory unavailable")
+
+suid_sgid_files = []
+suid_roots = list(dedup_search_dirs)
+for extra_r in ("/srv", "/var/www"):
+    if os.path.isdir(extra_r) and os.path.realpath(extra_r) not in seen_real_dirs:
+        suid_roots.append(extra_r)
+for sr in suid_roots:
+    if not os.path.isdir(sr):
+        continue
+    base_d = os.path.normpath(sr).count(os.sep)
+    try:
+        for cur, dirs, files in os.walk(sr):
+            if cur.count(os.sep) - base_d >= 4:
+                dirs[:] = []
+            else:
+                dirs[:] = [d for d in sorted(dirs) if d not in (".git", "node_modules", "proc", "sys", "dev")]
+            for fn in files:
+                fp = os.path.join(cur, fn)
+                try:
+                    st = os.lstat(fp)
+                    if stat.S_ISREG(st.st_mode) and (st.st_mode & (stat.S_ISUID | stat.S_ISGID)):
+                        suid_sgid_files.append(fp)
+                        if len(suid_sgid_files) >= 300:
+                            break
+                except OSError:
+                    continue
+            if len(suid_sgid_files) >= 300:
+                break
+    except OSError:
+        continue
+suid_sgid_files = sorted(set(suid_sgid_files))
+
+sensitive_dir_perms = {}
+for dp in SENSITIVE_DIR_PERM_TARGETS:
+    if not os.path.isdir(dp):
+        continue
+    try:
+        st = os.stat(dp)
+        sensitive_dir_perms[dp] = f"{oct(stat.S_IMODE(st.st_mode))}:{uid_to_name(st.st_uid)}:{gid_to_name(st.st_gid)}"
+    except OSError:
+        continue
+
 payload = {
     "services": services,
     "listeners": listeners,
     "custom_binaries": custom_binaries,
+    "container_images": container_images,
     "deployment_definitions": deploy_defs,
     "language_artifacts_and_sboms": artifacts,
     "schedules": schedules,
@@ -1679,6 +1857,14 @@ payload = {
         "ssh_authorized_keys_fingerprints": sorted(set(ssh_fps)),
         "firewall_hash": fw_hash,
         "proxy_config_hashes": proxy_config_hashes,
+        "file_capabilities": file_capabilities,
+        "sensitive_acls": sensitive_acls,
+        "suid_sgid_files": suid_sgid_files,
+        "sensitive_dir_perms": sensitive_dir_perms,
+    },
+    "coverage": {
+        "capabilities": cap_coverage,
+        "acls": acl_coverage,
     },
     "findings": findings,
     "partial_coverage": partial_coverage,

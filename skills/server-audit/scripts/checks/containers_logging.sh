@@ -74,6 +74,16 @@ run_containers_logging_checks() {
                 pass "podman-auto-update.timer enabled"
             fi
         fi
+        PM_LOG_LIMIT="false"
+        for _pmc in /etc/containers/containers.conf /etc/containers/containers.conf.d/*.conf; do
+            [[ -f "$_pmc" && -r "$_pmc" ]] || continue
+            if grep -qE '^[[:space:]]*log_size_max[[:space:]]*=' "$_pmc" 2>/dev/null; then
+                PM_LOG_LIMIT="true"
+            fi
+        done
+        if [[ "$PM_LOG_LIMIT" != "true" ]]; then
+            info "Podman containers.conf does not set log_size_max (consider configuring to bound container log growth)" "containers.podman.no_log_size_limit" "/etc/containers/containers.conf"
+        fi
     fi
 
     # Prometheus node_exporter
@@ -123,37 +133,53 @@ run_containers_logging_checks() {
 
     # Logging, auditd, FIM, time sync, and backup readiness
     set_category "logging_readiness"
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet auditd 2>/dev/null; then
-        if [[ "$IS_ROOT" == "true" ]] && command -v auditctl >/dev/null 2>&1; then
-            AUDIT_RULES="$(auditctl -l 2>/dev/null || true)"
-            if [[ -z "$AUDIT_RULES" ]] || grep -qi 'No rules' <<< "$AUDIT_RULES"; then
-                warn "auditd is active but has no audit rules loaded"
+    if [[ "$HAS_PYTHON3" == "true" ]]; then
+        run_audit_fim_log_check
+    else
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet auditd 2>/dev/null; then
+            if [[ "$IS_ROOT" == "true" ]] && command -v auditctl >/dev/null 2>&1; then
+                AUDIT_RULES="$(auditctl -l 2>/dev/null || true)"
+                if [[ -z "$AUDIT_RULES" ]] || grep -qi 'No rules' <<< "$AUDIT_RULES"; then
+                    warn "auditd is active but has no audit rules loaded"
+                else
+                    pass "auditd is active with audit rules loaded"
+                fi
             else
-                pass "auditd is active with audit rules loaded"
+                pass "auditd is active"
             fi
         else
-            pass "auditd is active"
+            info "auditd is not active (kernel audit trail not enabled)"
         fi
-    else
-        info "auditd is not active (kernel audit trail not enabled)"
-    fi
 
-    if [[ -f /etc/systemd/journald.conf || -d /etc/systemd/journald.conf.d ]]; then
-        J_FILES=()
-        [[ -r /etc/systemd/journald.conf ]] && J_FILES+=("/etc/systemd/journald.conf")
-        for jf in /etc/systemd/journald.conf.d/*.conf; do
-            [[ -r "$jf" ]] && J_FILES+=("$jf")
-        done
-        J_STORAGE=""
-        if [[ "${#J_FILES[@]}" -gt 0 ]]; then
-            J_STORAGE="$(grep -hiE '^[[:space:]]*Storage=' "${J_FILES[@]}" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
+        if [[ -f /etc/systemd/journald.conf || -d /etc/systemd/journald.conf.d ]]; then
+            J_FILES=()
+            [[ -r /etc/systemd/journald.conf ]] && J_FILES+=("/etc/systemd/journald.conf")
+            for jf in /etc/systemd/journald.conf.d/*.conf; do
+                [[ -r "$jf" ]] && J_FILES+=("$jf")
+            done
+            J_STORAGE=""
+            if [[ "${#J_FILES[@]}" -gt 0 ]]; then
+                J_STORAGE="$(grep -hiE '^[[:space:]]*Storage=' "${J_FILES[@]}" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
+            fi
+            if [[ "$J_STORAGE" == "volatile" ]]; then
+                warn "systemd-journald Storage=volatile (logs lost on reboot)"
+            elif [[ "$J_STORAGE" == "persistent" || -d /var/log/journal ]]; then
+                pass "systemd-journald persistent log storage enabled"
+            else
+                warn "systemd-journald persistent storage not enabled (/var/log/journal missing)"
+            fi
         fi
-        if [[ "$J_STORAGE" == "volatile" ]]; then
-            warn "systemd-journald Storage=volatile (logs lost on reboot)"
-        elif [[ "$J_STORAGE" == "persistent" || -d /var/log/journal ]]; then
-            pass "systemd-journald persistent log storage enabled"
+
+        FIM_FOUND=()
+        for fim_tool in aide wazuh-agent ossec-hids tripwire samhain; do
+            if command -v "$fim_tool" >/dev/null 2>&1 || (command -v systemctl >/dev/null 2>&1 && (systemctl is-active --quiet "$fim_tool" 2>/dev/null || systemctl is-enabled --quiet "${fim_tool}.timer" 2>/dev/null || systemctl is-enabled --quiet "dailyaidecheck.timer" 2>/dev/null)); then
+                FIM_FOUND+=("$fim_tool")
+            fi
+        done
+        if [[ "${#FIM_FOUND[@]}" -gt 0 ]]; then
+            pass "FIM tool detected: ${FIM_FOUND[*]}"
         else
-            warn "systemd-journald persistent storage not enabled (/var/log/journal missing)"
+            info "No file integrity monitoring tool detected (aide/wazuh/tripwire)"
         fi
     fi
 
@@ -167,18 +193,6 @@ run_containers_logging_checks() {
     fi
     if [[ "${#LOG_SHIPPERS[@]}" -gt 0 ]]; then
         info "Active log forwarder/shipper(s): ${LOG_SHIPPERS[*]}"
-    fi
-
-    FIM_FOUND=()
-    for fim_tool in aide wazuh-agent ossec-hids tripwire samhain; do
-        if command -v "$fim_tool" >/dev/null 2>&1 || (command -v systemctl >/dev/null 2>&1 && (systemctl is-active --quiet "$fim_tool" 2>/dev/null || systemctl is-enabled --quiet "${fim_tool}.timer" 2>/dev/null || systemctl is-enabled --quiet "dailyaidecheck.timer" 2>/dev/null)); then
-            FIM_FOUND+=("$fim_tool")
-        fi
-    done
-    if [[ "${#FIM_FOUND[@]}" -gt 0 ]]; then
-        pass "FIM tool detected: ${FIM_FOUND[*]}"
-    else
-        info "No file integrity monitoring tool detected (aide/wazuh/tripwire)"
     fi
 
     NTP_OK="false"
@@ -262,6 +276,11 @@ run_containers_logging_checks() {
     # Container and structured service discovery
     discover_service_inventory
 
+    # Backup evidence, rollback readiness, and operational recoverability (P2, P4, P11)
+    if [[ "$HAS_PYTHON3" == "true" ]]; then
+        run_backup_rollback_check
+    fi
+
     # Optional CVE check via OSV (IPv6-native, distro-aware, context-joined)
     if [[ "$CHECK_CVES" == "true" ]]; then
         set_category "cve"
@@ -276,7 +295,9 @@ run_containers_logging_checks() {
     # Optional upstream version checks (official origins only)
     if [[ "$CHECK_UPSTREAM" == "true" ]]; then
         set_category "upstream"
-        if ! command -v curl >/dev/null 2>&1; then
+        if [[ "$HAS_PYTHON3" == "true" ]]; then
+            run_upstream_audit
+        elif ! command -v curl >/dev/null 2>&1; then
             warn "curl missing; cannot run --check-upstream" "upstream.missing_curl" "upstream"
             record_skipped "upstream_checks" "curl not installed"
             record_partial "upstream" "missing_tool" "curl not installed"

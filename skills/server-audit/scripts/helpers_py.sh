@@ -144,3 +144,98 @@ run_cve_audit() {
     fi
     CVE_RESULT_JSON="$cve_out"
 }
+
+run_credentials_audit() {
+    [[ "$HAS_PYTHON3" == "true" ]] || return 0
+    local rc=0
+    local out=""
+    out="$(SA_IS_ROOT="$IS_ROOT" run_py_module_timeout 30 credentials_check.py 2>/dev/null)" || rc=$?
+    if [[ "$rc" -ne 0 || -z "$out" ]]; then
+        CRED_RESULT_JSON='{}'
+        record_partial "credentials" "engine_error" "credentials_check.py exited with code $rc"
+        return 0
+    fi
+    CRED_RESULT_JSON="$out"
+}
+
+run_audit_fim_log_check() {
+    [[ "$HAS_PYTHON3" == "true" ]] || return 0
+    local rc=0
+    local out=""
+    out="$(SA_IS_ROOT="$IS_ROOT" SA_AUDIT_SCRIPT="${SCRIPT_DIR:+${SCRIPT_DIR}/audit.sh}" run_py_module_timeout 30 audit_fim_log_check.py 2>/dev/null)" || rc=$?
+    if [[ "$rc" -ne 0 || -z "$out" ]]; then
+        AUDIT_FIM_RESULT_JSON='{}'
+        record_partial "audit_fim" "engine_error" "audit_fim_log_check.py exited with code $rc"
+        return 0
+    fi
+    AUDIT_FIM_RESULT_JSON="$out"
+}
+
+run_backup_rollback_check() {
+    [[ "$HAS_PYTHON3" == "true" ]] || return 0
+    local rc=0
+    local out=""
+    out="$(printf '%s' "$INVENTORY_JSON" | SA_IS_ROOT="$IS_ROOT" \
+        SA_BACKUP_EVIDENCE="$BACKUP_EVIDENCE_FILE" \
+        SA_VERIFY_BACKUP_ARCHIVE="$VERIFY_BACKUP_ARCHIVE" \
+        run_py_module_timeout 45 backup_rollback_check.py 2>/dev/null)" || rc=$?
+    if [[ "$rc" -ne 0 || -z "$out" ]]; then
+        BACKUP_ROLLBACK_RESULT_JSON='{}'
+        record_partial "backups" "engine_error" "backup_rollback_check.py exited with code $rc"
+        return 0
+    fi
+    BACKUP_ROLLBACK_RESULT_JSON="$out"
+}
+
+run_upstream_audit() {
+    [[ "$HAS_PYTHON3" == "true" ]] || return 0
+    local rc=0
+    local out=""
+    out="$({
+        printf '@@SA_UPSTREAM_INV@@\n%s\n' "$INVENTORY_JSON"
+        printf '@@SA_UPSTREAM_CVE@@\n%s\n' "$CVE_RESULT_JSON"
+    } | SA_HAPROXY_VER="${HAPROXY_VER:-}" \
+        SA_VINYL_VER="${VINYL_VER:-}" \
+        SA_NODE_EXP_VER="${NODE_EXP_VER:-}" \
+        SA_CHECK_CVES="$CHECK_CVES" \
+        run_py_module_timeout 60 upstream_check.py 2>/dev/null)" || rc=$?
+    if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+        UPSTREAM_RESULT_JSON='{"findings":[],"partial_coverage":[{"area":"upstream","reason":"timeout","detail":"upstream_check.py timed out after 60s"}],"coverage":{"upstream":"partial"},"meta":{}}'
+        record_partial "upstream" "timeout" "upstream_check.py timed out after 60s"
+        return 0
+    fi
+    if [[ "$rc" -ne 0 || -z "$out" ]]; then
+        UPSTREAM_RESULT_JSON='{}'
+        record_partial "upstream" "engine_error" "upstream_check.py exited with code $rc"
+        return 0
+    fi
+    UPSTREAM_RESULT_JSON="$out"
+}
+
+run_net_probes() {
+    [[ "$HAS_PYTHON3" == "true" ]] || return 0
+    if [[ "${#PROBE_HTTP_URLS[@]}" -eq 0 && "${#PROBE_DNS_DOMAINS[@]}" -eq 0 ]]; then
+        return 0
+    fi
+    local http_joined="" dns_joined=""
+    if [[ "${#PROBE_HTTP_URLS[@]}" -gt 0 ]]; then
+        http_joined="$(printf '%s\n' "${PROBE_HTTP_URLS[@]}")"
+    fi
+    if [[ "${#PROBE_DNS_DOMAINS[@]}" -gt 0 ]]; then
+        dns_joined="$(printf '%s\n' "${PROBE_DNS_DOMAINS[@]}")"
+    fi
+    local rc=0
+    local out=""
+    out="$(SA_PROBE_HTTP_URLS="$http_joined" SA_PROBE_DNS_DOMAINS="$dns_joined" run_py_module_timeout 45 net_probes.py 2>/dev/null)" || rc=$?
+    if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+        NET_PROBE_RESULT_JSON='{"findings":[],"partial_coverage":[{"area":"http_tls_dns","reason":"timeout","detail":"net_probes.py timed out after 45s"}],"coverage":{"http_tls_dns":"partial"},"meta":{}}'
+        record_partial "http_tls_dns" "timeout" "net_probes.py timed out after 45s"
+        return 0
+    fi
+    if [[ "$rc" -ne 0 || -z "$out" ]]; then
+        NET_PROBE_RESULT_JSON='{}'
+        record_partial "http_tls_dns" "engine_error" "net_probes.py exited with code $rc"
+        return 0
+    fi
+    NET_PROBE_RESULT_JSON="$out"
+}

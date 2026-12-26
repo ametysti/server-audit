@@ -8,6 +8,10 @@ CHECK_KEV_EPSS="false"
 ONLY_DB="false"
 SKIP_DB="false"
 PROBE_ORIGIN=""
+PROBE_HTTP_URLS=()
+PROBE_DNS_DOMAINS=()
+BACKUP_EVIDENCE_FILE=""
+VERIFY_BACKUP_ARCHIVE=""
 OUTPUT_FORMAT="text"
 JSON_OUT=""
 MARKDOWN_OUT=""
@@ -31,6 +35,13 @@ SKIPPED_RECORDS=""
 PARTIAL_RECORDS=""
 INVENTORY_JSON="{}"
 CVE_RESULT_JSON="{}"
+CRED_RESULT_JSON="{}"
+AUDIT_FIM_RESULT_JSON="{}"
+BACKUP_ROLLBACK_RESULT_JSON="{}"
+UPSTREAM_RESULT_JSON="{}"
+NET_PROBE_RESULT_JSON="{}"
+PROVIDER_BOUNDARY_JSON="{}"
+MODULES_META_JSON="{}"
 
 usage() {
     cat <<'EOF'
@@ -75,6 +86,17 @@ Options:
   --probe-origin <ip-or-host>   Actively test HTTP (80) and HTTPS (443) directly
                                 against an origin IP/host. Run from an external
                                 non-CDN machine to detect origin bypasses.
+  --probe-http <url>            Opt-in scoped HTTP/TLS probe for headers, cert
+                                match, and cookie attributes (repeatable).
+  --probe-dns <domain>          Opt-in scoped DNS probe for CAA, DNSSEC,
+                                dangling CNAME, and private IP exposure
+                                (repeatable).
+  --backup-evidence <path>      Optional JSON file attesting remote backup age,
+                                restore-test results, immutability, and
+                                recovery readiness metadata.
+  --verify-backup-archive <p>   Opt-in isolated restore verification of a local
+                                backup archive in a temporary 0700 directory
+                                (never prints contents or modifies production).
   -h, --help                    Show this help text.
 
 Exit codes:
@@ -171,6 +193,38 @@ parse_cli_args() {
             PROBE_ORIGIN="$2"
             shift
             ;;
+        --probe-http)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "ERROR: --probe-http requires an http:// or https:// URL." >&2
+                exit 2
+            fi
+            PROBE_HTTP_URLS+=("$2")
+            shift
+            ;;
+        --probe-dns)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "ERROR: --probe-dns requires a domain name." >&2
+                exit 2
+            fi
+            PROBE_DNS_DOMAINS+=("$2")
+            shift
+            ;;
+        --backup-evidence)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "ERROR: --backup-evidence requires a file path." >&2
+                exit 2
+            fi
+            BACKUP_EVIDENCE_FILE="$2"
+            shift
+            ;;
+        --verify-backup-archive)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "ERROR: --verify-backup-archive requires a file path." >&2
+                exit 2
+            fi
+            VERIFY_BACKUP_ARCHIVE="$2"
+            shift
+            ;;
         --prefer-firewall)
             if [[ $# -lt 2 || -z "${2:-}" ]]; then
                 echo "ERROR: --prefer-firewall requires nftables, iptables, ufw, or firewalld." >&2
@@ -233,6 +287,37 @@ if [[ -n "$EXCEPTIONS_FILE" && ! -r "$EXCEPTIONS_FILE" ]]; then
     exit 2
 fi
 
+if [[ "${#PROBE_HTTP_URLS[@]}" -gt 0 ]]; then
+    for _pu in "${PROBE_HTTP_URLS[@]}"; do
+        case "$_pu" in
+            http://*|https://*) ;;
+            *)
+                echo "ERROR: --probe-http URL must start with http:// or https://: $_pu" >&2
+                exit 2
+                ;;
+        esac
+    done
+fi
+
+if [[ "${#PROBE_DNS_DOMAINS[@]}" -gt 0 ]]; then
+    for _pd in "${PROBE_DNS_DOMAINS[@]}"; do
+        if [[ -z "$_pd" || "$_pd" =~ [[:space:]] || ! "$_pd" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "ERROR: --probe-dns domain is invalid: $_pd" >&2
+            exit 2
+        fi
+    done
+fi
+
+if [[ -n "$BACKUP_EVIDENCE_FILE" && ! -r "$BACKUP_EVIDENCE_FILE" ]]; then
+    echo "ERROR: --backup-evidence file does not exist or is unreadable: $BACKUP_EVIDENCE_FILE" >&2
+    exit 2
+fi
+
+if [[ -n "$VERIFY_BACKUP_ARCHIVE" && ( ! -f "$VERIFY_BACKUP_ARCHIVE" || ! -r "$VERIFY_BACKUP_ARCHIVE" ) ]]; then
+    echo "ERROR: --verify-backup-archive file does not exist, is not a regular file, or is unreadable: $VERIFY_BACKUP_ARCHIVE" >&2
+    exit 2
+fi
+
     has_python3() {
         command -v python3 >/dev/null 2>&1 || return 1
         python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)' >/dev/null 2>&1
@@ -244,8 +329,8 @@ fi
     fi
 
     if [[ "$HAS_PYTHON3" != "true" ]]; then
-        if [[ "$OUTPUT_FORMAT" != "text" || -n "$JSON_OUT" || -n "$MARKDOWN_OUT" || -n "$STATE_FILE" || -n "$COMPARE_STATE" || -n "$EXCEPTIONS_FILE" || "$CHANGES_ONLY" == "true" || "$CHECK_CVES" == "true" ]]; then
-            echo "ERROR: python3 (3.7+) is required for --format json/markdown, --json-out, --markdown-out, --state-file, --compare-state, --exceptions, --changes-only, and --check-cves." >&2
+        if [[ "$OUTPUT_FORMAT" != "text" || -n "$JSON_OUT" || -n "$MARKDOWN_OUT" || -n "$STATE_FILE" || -n "$COMPARE_STATE" || -n "$EXCEPTIONS_FILE" || "$CHANGES_ONLY" == "true" || "$CHECK_CVES" == "true" || "${#PROBE_HTTP_URLS[@]}" -gt 0 || "${#PROBE_DNS_DOMAINS[@]}" -gt 0 || -n "$BACKUP_EVIDENCE_FILE" || -n "$VERIFY_BACKUP_ARCHIVE" ]]; then
+            echo "ERROR: python3 (3.7+) is required for --format json/markdown, --json-out, --markdown-out, --state-file, --compare-state, --exceptions, --changes-only, --check-cves, --probe-http, --probe-dns, --backup-evidence, and --verify-backup-archive." >&2
             exit 2
         fi
     fi

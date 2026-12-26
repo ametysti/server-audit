@@ -106,6 +106,9 @@ files = [
     "skills/server-audit/SKILL.md",
     "README.md",
     "AGENTS.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
     "tests/test_audit.sh",
     ".gitignore",
     ".gitattributes",
@@ -114,6 +117,9 @@ files = [
 ]
 files.extend(str(p) for p in sorted(pathlib.Path("skills/server-audit/scripts").rglob("*.sh")))
 files.extend(str(p) for p in sorted(pathlib.Path("skills/server-audit/scripts").rglob("*.py")))
+if pathlib.Path("examples").exists():
+    for ext in ("*.md", "*.json", "*.sh", "*.service", "*.timer"):
+        files.extend(str(p) for p in sorted(pathlib.Path("examples").rglob(ext)))
 
 errors = []
 banner_re = re.compile(r"^\s*#\s*-{3,}")
@@ -132,6 +138,8 @@ for rel in files:
     text = raw.decode("utf-8")
     if "\u2014" in text:
         errors.append(f"em-dash found: {rel}")
+    if rel.endswith(".py") and any(ln == "PY" for ln in text.splitlines()):
+        errors.append(f"standalone PY line (breaks build.sh heredoc) in {rel}")
     if rel.endswith(".sh"):
         in_py = False
         for i, line in enumerate(text.splitlines(), 1):
@@ -175,6 +183,10 @@ expect_rc2 "--state-file with --compare-state" --state-file a.json --compare-sta
 expect_rc2 "--prefer-firewall bogus" --prefer-firewall bogus
 expect_rc2 "--prefer-firewall missing value" --prefer-firewall
 expect_rc2 "--format bogus" --format bogus
+expect_rc2 "--probe-http invalid scheme" --probe-http ftp://example.invalid
+expect_rc2 "--probe-dns invalid chars" --probe-dns "bad domain!"
+expect_rc2 "--backup-evidence missing file" --backup-evidence /nonexistent-backup-evidence.json
+expect_rc2 "--verify-backup-archive missing file" --verify-backup-archive /nonexistent-backup.tar.gz
 pass_test "CLI option validation (multi-file and release bundle)"
 
 # 7. Helper function unit tests (sourced directly from core.sh)
@@ -397,15 +409,266 @@ with tempfile.TemporaryDirectory() as td:
 PY
 pass_test "nginx_check.py and env_check.py unit tests"
 
-# 11. Optional live read-only smoke tests (multi-file and standalone release bundle)
+# 11. New module fixture and parser unit tests (P1, P2, P3, P4, P6, P8, P9)
+python3 - "$SKILL_DIR/py" "$REPO_ROOT/tests/fixtures" <<'PY'
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+py_dir, fix_dir = sys.argv[1], sys.argv[2]
+
+# 11a. P3 credentials_check.py Debian fixture + secret non-leakage
+proc = subprocess.run(
+    [sys.executable, os.path.join(py_dir, "credentials_check.py"), "--root", os.path.join(fix_dir, "credentials_debian")],
+    text=True, capture_output=True, check=True,
+)
+for secret in ("SYNTHETICHASHNEVERLEAKED", "SYNTHETIC_REUSED_TOKEN_987654321", "changeme"):
+    assert secret not in proc.stdout and secret not in proc.stderr, f"P3 leaked secret: {secret}"
+deb_doc = json.loads(proc.stdout)
+deb_ids = {f["id"] for f in deb_doc["findings"]}
+for exp_id in (
+    "accounts.password_strength_unknown",
+    "accounts.pam.no_pwquality",
+    "accounts.pam.no_lockout",
+    "accounts.sudo.dangerous_env_keep",
+    "accounts.sudo.dangerous_nopasswd_cmd",
+    "accounts.sudo.wildcard_command",
+    "accounts.password_never_expires",
+    "accounts.unexpected_admin_group_member",
+    "accounts.cred.placeholder_value",
+    "accounts.cred.reused_secret_metadata",
+):
+    assert exp_id in deb_ids, f"Debian fixture missing {exp_id}: {deb_ids}"
+
+# 11b. P3 credentials_check.py RHEL fixture (locked account must not trigger password_never_expires)
+proc_rhel = subprocess.run(
+    [sys.executable, os.path.join(py_dir, "credentials_check.py"), "--root", os.path.join(fix_dir, "credentials_rhel")],
+    text=True, capture_output=True, check=True,
+)
+assert "SYNTHETICRHELHASH" not in proc_rhel.stdout
+rhel_doc = json.loads(proc_rhel.stdout)
+rhel_ids = {f["id"] for f in rhel_doc["findings"]}
+assert "accounts.pam.weak_minlen" in rhel_ids, f"RHEL fixture missing weak_minlen: {rhel_ids}"
+assert "accounts.pam.no_pwquality" not in rhel_ids, f"RHEL fixture false positive no_pwquality: {rhel_ids}"
+assert "accounts.pam.no_lockout" not in rhel_ids, f"RHEL fixture false positive no_lockout: {rhel_ids}"
+
+# 11c. P6 audit_fim_log_check.py fixture
+af_root = os.path.join(fix_dir, "audit_fim")
+proc_af = subprocess.run(
+    [sys.executable, os.path.join(py_dir, "audit_fim_log_check.py"), "--root", af_root, "--mock-cmd-json", os.path.join(af_root, "mock_cmds.json")],
+    text=True, capture_output=True, check=True,
+)
+af_doc = json.loads(proc_af.stdout)
+af_ids = {f["id"] for f in af_doc["findings"]}
+for exp_id in (
+    "logging.auditd.lost_events",
+    "logging.auditd.high_backlog",
+    "logging.auditd.missing_rule_coverage",
+    "logging.auditd.disk_full_halts_host",
+    "logging.auditd.silent_event_loss",
+    "fim.missing_watched_paths",
+    "logging.journald.no_size_retention_limit",
+):
+    assert exp_id in af_ids, f"audit_fim fixture missing {exp_id}: {af_ids}"
+
+# 11d. P2/P4 backup_rollback_check.py fixture + isolated archive verification
+inv_txt = open(os.path.join(fix_dir, "backup_rollback", "inventory.json"), "r", encoding="utf-8").read()
+ev_file = os.path.join(fix_dir, "backup_rollback", "evidence_failed.json")
+with tempfile.TemporaryDirectory() as td:
+    arch = os.path.join(td, "backup.tar.gz")
+    secret_marker = "SYNTHETIC_ARCHIVE_CONTENT_MUST_NOT_APPEAR"
+    with tarfile.open(arch, "w:gz") as tf:
+        payload = secret_marker.encode("utf-8")
+        ti = tarfile.TarInfo("etc/app.conf")
+        ti.size = len(payload)
+        tf.addfile(ti, io.BytesIO(payload))
+    proc_br = subprocess.run(
+        [sys.executable, os.path.join(py_dir, "backup_rollback_check.py"),
+         "--backup-evidence", ev_file, "--verify-backup-archive", arch],
+        input=inv_txt, text=True, capture_output=True, check=True,
+    )
+    assert secret_marker not in proc_br.stdout and secret_marker not in proc_br.stderr, "archive contents leaked!"
+    br_doc = json.loads(proc_br.stdout)
+    br_ids = {f["id"] for f in br_doc["findings"]}
+    for exp_id in (
+        "backup.snapshot_stale",
+        "backup.restore_test_failed",
+        "backup.archive_verify_passed",
+        "rollback.container_unpinned_tag",
+        "rollback.no_previous_image_retained",
+        "rollback.no_healthcheck",
+        "rollback.auto_update_stateful_risk",
+    ):
+        assert exp_id in br_ids, f"backup_rollback fixture missing {exp_id}: {br_ids}"
+    assert br_doc["meta"]["backup_evidence"]["archive_verification"]["temp_cleaned"] is True
+
+# 11e. P1 cve.py container package parsers
+dpkg_sample = "Package: openssl\nStatus: install ok installed\nVersion: 3.0.13-1~deb12u1\n\nPackage: libssl3\nSource: openssl\nStatus: install ok installed\nVersion: 3.0.13-1~deb12u1\n\nPackage: removed-pkg\nStatus: deinstall ok config-files\nVersion: 1.0\n"
+p_dpkg = subprocess.run([sys.executable, os.path.join(py_dir, "cve.py"), "--test-parse-container", "dpkg"], input=dpkg_sample, text=True, capture_output=True, check=True)
+assert json.loads(p_dpkg.stdout) == [["openssl", "3.0.13-1~deb12u1"]], p_dpkg.stdout
+
+apk_sample = "P:busybox\nV:1.36.1-r29\n\nP:openssl\nV:3.3.2-r0\n"
+p_apk = subprocess.run([sys.executable, os.path.join(py_dir, "cve.py"), "--test-parse-container", "apk"], input=apk_sample, text=True, capture_output=True, check=True)
+assert json.loads(p_apk.stdout) == [["busybox", "1.36.1-r29"], ["openssl", "3.3.2-r0"]], p_apk.stdout
+
+os_sample = 'ID=debian\nVERSION_ID="12"\n'
+p_os = subprocess.run([sys.executable, os.path.join(py_dir, "cve.py"), "--test-parse-container", "os"], input=os_sample, text=True, capture_output=True, check=True)
+assert json.loads(p_os.stdout)["ecosystem"] == "Debian:12", p_os.stdout
+
+# 11e2. P1 cve.py container triage suppresses unfixed unimportant / non-critical noise
+triage_in = {
+    "ecosystem": "Debian:13",
+    "packages_queried": 4,
+    "cvm": {
+        "DEBIAN-CVE-2026-0001": ["Debian:13:openssl@3.5.0-1"],
+        "DEBIAN-CVE-2026-0002": ["Debian:13:coreutils@9.7-3"],
+        "DEBIAN-CVE-2026-0003": ["Debian:13:glibc@2.41-12"],
+        "DEBIAN-CVE-2026-0004": ["Debian:13:sqlite3@3.46.1-7"],
+    },
+    "details": {
+        "DEBIAN-CVE-2026-0001": {
+            "upstream": ["CVE-2026-0001"],
+            "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N"}],
+            "affected": [{"package": {"ecosystem": "Debian:13", "name": "openssl"}, "ecosystem_specific": {"urgency": "high"}, "ranges": [{"events": [{"introduced": "0"}, {"fixed": "3.5.0-2"}]}]}],
+        },
+        "DEBIAN-CVE-2026-0002": {
+            "upstream": ["CVE-2026-0002"],
+            "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N"}],
+            "affected": [{"package": {"ecosystem": "Debian:13", "name": "coreutils"}, "ecosystem_specific": {"urgency": "unimportant"}, "ranges": [{"events": [{"introduced": "0"}]}]}],
+        },
+        "DEBIAN-CVE-2026-0003": {
+            "upstream": ["CVE-2026-0003"],
+            "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N"}],
+            "affected": [{"package": {"ecosystem": "Debian:13", "name": "glibc"}, "ecosystem_specific": {"urgency": "not yet assigned"}, "ranges": [{"events": [{"introduced": "0"}]}]}],
+        },
+        "DEBIAN-CVE-2026-0004": {
+            "upstream": ["CVE-2026-0004"],
+            "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],
+            "affected": [{"package": {"ecosystem": "Debian:13", "name": "sqlite3"}, "ecosystem_specific": {"urgency": "high"}, "ranges": [{"events": [{"introduced": "0"}]}]}],
+        },
+    },
+}
+p_tr = subprocess.run([sys.executable, os.path.join(py_dir, "cve.py"), "--test-triage-container"], input=json.dumps(triage_in), text=True, capture_output=True, check=True)
+tr_doc = json.loads(p_tr.stdout)
+assert tr_doc["rec"]["fixable"] == 1, tr_doc
+assert tr_doc["rec"]["ignored_count"] == 1, tr_doc
+assert tr_doc["rec"]["unfixed"] == 2, tr_doc
+assert tr_doc["rec"]["security_release_status"] == "fix_available_rebuild_needed", tr_doc
+tr_by_id = {f["id"]: f["level"] for f in tr_doc["findings"]}
+assert tr_by_id.get("cve.container.fixable.cve-2026-0001.example-app") == "FAIL", tr_by_id
+assert tr_by_id.get("cve.container.unfixed.cve-2026-0004.example-app") == "WARN", tr_by_id
+assert not any("cve-2026-0002" in k or "cve-2026-0003" in k for k in tr_by_id), tr_by_id
+
+# 11f. P8 nginx_check.py TLS HSTS/CSP/admin route checks + net_probes cookie stripping
+tls_ng = """
+server {
+    ssl_certificate /etc/ssl/certs/example.crt;
+    location /metrics {
+        proxy_pass http://127.0.0.1:9100;
+    }
+}
+"""
+p_ng = subprocess.run([sys.executable, os.path.join(py_dir, "nginx_check.py")], input=tls_ng, text=True, capture_output=True, check=True)
+ng_codes = {ln.split("\t", 1)[0] for ln in p_ng.stdout.splitlines() if ln.strip()}
+for exp_c in ("admin_metrics_exposed", "missing_hsts", "missing_csp"):
+    assert exp_c in ng_codes, f"nginx missing {exp_c}: {ng_codes}"
+
+p_ck = subprocess.run([sys.executable, os.path.join(py_dir, "net_probes.py"), "--test-parse-cookie"],
+                      input="session=SUPERSECRETCOOKIEVAL123; Path=/; HttpOnly", text=True, capture_output=True, check=True)
+assert "SUPERSECRETCOOKIEVAL123" not in p_ck.stdout, "cookie value leaked!"
+ck_doc = json.loads(p_ck.stdout)
+assert ck_doc == {"name": "session", "secure": False, "httponly": True, "samesite": "missing"}, ck_doc
+
+p_ip = subprocess.run([sys.executable, os.path.join(py_dir, "net_probes.py"), "--test-classify-ip"],
+                      input="10.0.0.5", text=True, capture_output=True, check=True)
+assert json.loads(p_ip.stdout)["class"] == "private_or_internal"
+
+# 11g. P9 report.py state-diff drift alerting + coverage map + Set-Cookie redaction
+with tempfile.TemporaryDirectory() as td:
+    st_path = os.path.join(td, "prev_state.json")
+    prev_state = {
+        "schema_version": "1.0",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "findings": {},
+        "services": [],
+        "custom_binary_hashes": {},
+        "listeners": [],
+        "host_snapshot": {
+            "users": [],
+            "sudo_rules_hash": "abc",
+            "ssh_authorized_keys_fingerprints": [],
+            "firewall_hash": "def",
+            "proxy_config_hashes": {},
+            "file_capabilities": {},
+            "sensitive_acls": {},
+            "suid_sgid_files": [],
+            "sensitive_dir_perms": {"/etc/ssh": "0o755:root:root"},
+        },
+    }
+    with open(st_path, "w", encoding="utf-8") as sf:
+        json.dump(prev_state, sf)
+    inv_now = {
+        "services": [],
+        "listeners": [],
+        "custom_binaries": [],
+        "host_snapshot": {
+            "users": [],
+            "sudo_rules_hash": "abc",
+            "ssh_authorized_keys_fingerprints": [],
+            "firewall_hash": "def",
+            "proxy_config_hashes": {},
+            "file_capabilities": {"/usr/local/bin/tool": "cap_sys_admin+ep"},
+            "sensitive_acls": {"/etc/sudoers": ["user:alice:r--"]},
+            "suid_sgid_files": ["/usr/local/bin/suidtool"],
+            "sensitive_dir_perms": {"/etc/ssh": "0o777:root:root"},
+        },
+    }
+    payload = (
+        "@@SA_BOUNDARY_9e8f1c2d:FINDINGS@@\n"
+        "INFO\ttest.cookie\ttest\ttgt\tSet-Cookie: sid=SECRETCOOKIETEST999; HttpOnly\t\t\t\t\tfalse\n"
+        "@@SA_BOUNDARY_9e8f1c2d:SKIPPED@@\n\n"
+        "@@SA_BOUNDARY_9e8f1c2d:PARTIAL@@\n\n"
+        "@@SA_BOUNDARY_9e8f1c2d:INVENTORY@@\n" + json.dumps(inv_now) + "\n"
+        "@@SA_BOUNDARY_9e8f1c2d:CVE@@\n{}\n"
+    )
+    env = os.environ.copy()
+    env.update({
+        "SA_SCHEMA_VERSION": "1.0", "SA_STARTED_AT": "2026-01-02T00:00:00Z",
+        "SA_FORMAT": "json", "SA_COMPARE_STATE": st_path, "SA_CHANGES_ONLY": "true",
+    })
+    p_st = subprocess.run([sys.executable, os.path.join(py_dir, "report.py")], input=payload, text=True, capture_output=True, env=env, check=False)
+    assert p_st.returncode == 3, f"expected rc 3 for P9 state drift, got {p_st.returncode}: {p_st.stderr}"
+    assert "SECRETCOOKIETEST999" not in p_st.stdout, "Set-Cookie value leaked!"
+    st_doc = json.loads(p_st.stdout)
+    assert "coverage" in st_doc and st_doc["coverage"]["provider_boundary"] == "unverified"
+    assert st_doc["changes"]["file_capabilities_added"] == ["/usr/local/bin/tool"]
+    assert st_doc["changes"]["sensitive_acls_added"] == ["/etc/sudoers"]
+    assert st_doc["changes"]["suid_sgid_added"] == ["/usr/local/bin/suidtool"]
+    assert len(st_doc["changes"]["sensitive_dir_perms_changed"]) == 1
+PY
+pass_test "fixture, container parser, cookie/DNS, P9 state-diff, and redaction unit tests"
+
+# 12. Optional live read-only smoke tests (multi-file and standalone release bundle)
 if [[ "$DO_SMOKE" == "true" ]]; then
     smoke_dir="$(mktemp -d)"
     run_smoke() {
         local label="$1"
         local script_path="$2"
         local smoke_rc=0
-        local smoke_out leftover
-        smoke_out="$(cd "$smoke_dir" && bash "$script_path" --format json)" || smoke_rc=$?
+        local smoke_out smoke_err leftover
+        smoke_err="$(mktemp)"
+        smoke_out="$(cd "$smoke_dir" && bash "$script_path" --format json 2>"$smoke_err")" || smoke_rc=$?
+        if [[ -s "$smoke_err" ]]; then
+            cat "$smoke_err" >&2
+            rm -f "$smoke_err"
+            fail_test "$label smoke test wrote to stderr"
+        fi
+        rm -f "$smoke_err"
         case "$smoke_rc" in
             0|1|3|4) ;;
             *) fail_test "$label smoke test returned unexpected exit code $smoke_rc" ;;
