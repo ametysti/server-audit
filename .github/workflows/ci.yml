@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint shell scripts with ShellCheck
+        run: |
+          mapfile -t sh_files < <(find audit.sh scripts/build.sh tests/test_audit.sh skills/server-audit/scripts -type f -name '*.sh' | sort)
+          shellcheck -s bash -S warning -e SC1091,SC2034 "${sh_files[@]}"
+      - name: Run test suite and read-only smoke tests
+        run: bash tests/test_audit.sh --smoke
+
+  distro-matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12
+          - debian:13
+          - ubuntu:24.04
+          - alpine:latest
+          - rockylinux:9
+          - fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build standalone release bundle
+        run: bash scripts/build.sh --out dist/audit.sh
+      - name: Test multi-file and standalone bundle on ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          img="${{ matrix.image }}"
+          setup=""
+          if [[ "$img" == alpine* ]]; then
+            setup="apk add --no-cache -q bash && "
+          fi
+
+          # Multi-file execution
+          err_mf="$(mktemp)"
+          rc=0
+          docker run --rm -v "$PWD/skills/server-audit/scripts:/sa:ro" "$img" sh -c "${setup}bash /sa/audit.sh" >/dev/null 2>"$err_mf" || rc=$?
+          if [[ ! "$rc" =~ ^[0134]$ ]]; then
+            echo "ERROR: multi-file $img exited $rc" >&2
+            cat "$err_mf" >&2
+            exit 1
+          fi
+          if [[ -s "$err_mf" ]]; then
+            echo "ERROR: multi-file $img wrote to stderr:" >&2
+            cat "$err_mf" >&2
+            exit 1
+          fi
+          rm -f "$err_mf"
+
+          # Standalone release bundle execution
+          err_bd="$(mktemp)"
+          rc=0
+          docker run --rm -i "$img" sh -c "${setup}bash -s" < dist/audit.sh >/dev/null 2>"$err_bd" || rc=$?
+          if [[ ! "$rc" =~ ^[0134]$ ]]; then
+            echo "ERROR: bundle $img exited $rc" >&2
+            cat "$err_bd" >&2
+            exit 1
+          fi
+          if [[ -s "$err_bd" ]]; then
+            echo "ERROR: bundle $img wrote to stderr:" >&2
+            cat "$err_bd" >&2
+            exit 1
+          fi
+          rm -f "$err_bd"
+          echo "[OK] $img (multi-file and standalone bundle, 0 stderr bytes)"

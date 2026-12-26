@@ -4,8 +4,13 @@ Maintenance and contribution rules for `server-audit`.
 
 ## Repository layout
 
-- `audit.sh`: self-contained audit script. Default runs are offline and read-only (no outbound network calls, no filesystem writes). Optional flags enable network checks, structured output, state tracking, and `--fix`.
+- `skills/server-audit/scripts/`: modular editable source and runtime layout (`audit.sh` entrypoint, `core.sh`, `helpers_py.sh`, `checks/*.sh`, `report.sh`, and standalone `py/*.py`). Bundled directly by `npx skills add` with no duplicates or generated files in git.
+- `audit.sh`: 4-line root launcher delegating to `skills/server-audit/scripts/audit.sh`.
+- `scripts/build.sh`: zero-dependency bundler that builds a standalone single-file `dist/audit.sh` (gitignored) for GitHub Releases (`--out <path>`).
 - `skills/server-audit/SKILL.md`: full audit and remediation runbook paired with `audit.sh`.
+- `tests/test_audit.sh`: zero-dependency regression, syntax, optional `shellcheck`, release-bundle build, hygiene, redaction, and optional `--smoke` test suite.
+- `.github/workflows/ci.yml`: CI workflow running `shellcheck`, `tests/test_audit.sh --smoke`, and a multi-distro container matrix (multi-file and standalone bundle).
+- `.github/workflows/release.yml`: tag-triggered workflow publishing standalone `audit.sh` and `SHA256SUMS` to GitHub Releases.
 - `LICENSE`: MIT License.
 
 ## Supply chain and network rules
@@ -40,4 +45,4 @@ Public repository. Never commit hostnames, private domains, Tailscale tailnet ID
 
 - Use pure LF (`\n`) line endings, UTF-8 without BOM, plain technical prose, no em-dashes, and no `# --- ... ---` banner comments.
 - Never pipe commands directly into `grep -q` under `set -euo pipefail`; capture output into a variable first to avoid SIGPIPE races.
-- Validate with `bash -n audit.sh` and run `./audit.sh` read-only across supported Linux distributions before merging changes.
+- Validate with `bash tests/test_audit.sh --smoke` (tests both multi-file execution and a temporary standalone release bundle) and run `./audit.sh` read-only across supported Linux distributions before merging changes.

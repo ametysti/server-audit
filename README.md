@@ -11,14 +11,15 @@ Covers OS and updates, crypto and post-quantum TLS, accounts/secrets/persistence
 <details>
 <summary>Full check list</summary>
 
-- System and updates: OS and kernel details, offline pending updates (`apt`, `dnf`, `apk`, `pacman`), cross-distro reboot and stale-kernel checks (`/var/run/reboot-required`, `needs-restarting -r`, missing `/lib/modules/$(uname -r)`), disk and RAM headroom, failed systemd units, and `unattended-upgrades` / `dnf-automatic`.
+- System and updates: OS and kernel details, offline pending updates (`apt`, `dnf`, `apk`, `pacman`), cross-distro reboot and stale-kernel checks (`/var/run/reboot-required`, `needs-restarting -r`, missing `/lib/modules/$(uname -r)`), root and non-root local disk and inode usage, RAM headroom, missing swap on <= 4 GiB RAM hosts, recent kernel OOM kills, failed systemd units, systemd crash loops (`NRestarts >= 5`), custom unsandboxed public root services, and `unattended-upgrades` / `dnf-automatic`.
 - Crypto and TLS: OpenSSL version and `X25519MLKEM768` support, RHEL/Fedora `update-crypto-policies`, local TLS certificate expiry and weak keys/SHA-1 signatures, and Let's Encrypt renewal timers or cron jobs.
-- Accounts, permissions, and persistence: non-root UID 0 users, empty `/etc/shadow` hashes, `NOPASSWD: ALL`, `/etc/ld.so.preload`, SUID/SGID files in temp paths, world-writable cron or unit files, web-root `.git` directories and SQL dumps (`*.sql`, `*.sql.gz`, `*.dump`), world-readable `.env`/`.env.*` files (excluding `.example`, `.sample`, `.template`), systemd `EnvironmentFile` permissions (secret-like key names only for `/etc/default/*` and `/etc/sysconfig/*`), SSH private and host key permissions, user cloud/DB/CLI credential files, and world-readable TLS private keys.
-- Kernel, MAC, and SSH: `sysctl` baseline (including `tcp_syncookies`, protected links/FIFOs/regular files, `unprivileged_bpf_disabled`, `randomize_va_space`, `accept_source_route`), `/dev/shm` and separate `/tmp`/`/var/tmp` mount options, AppArmor/SELinux status, and context-aware OpenSSH (`sshd -t`, `sshd -T`, `AuthorizedKeysCommand`, forced `command=` entries, PQ KEX via `ssh -Q kex`, `authorized_keys` strength including OpenSSH 10.6+ `mldsa44-ed25519`, public password-auth failures, quiet on Tailscale-only hosts).
-- Network, firewalls, and proxies: `nftables`, `ufw`, and `firewalld`, CDN origin-bypass checks (populated sets, no open 80/443 rules, guarded real-IP headers), Tailscale (`TS_SSH_DISABLE_FORWARDING=1`), WireGuard, `fail2ban`/`crowdsec`, wildcard listeners (`:2375`, `:2019`, `:5900`, `:10250`, DB/broker ports, `:11434`, `:8888`, `:6333`, `:6334`, `:19530`, `:8188`, `:9100`, public `:22`), HAProxy, Nginx, Caddy, Traefik, Apache, and Vinyl Cache 9 / legacy Varnish.
+- Accounts, permissions, and persistence: non-root UID 0 users, empty `/etc/shadow` hashes, legacy password hash algorithms (DES/MD5/SHA-256, usernames only), core auth file permissions (`/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`), missing sticky bit on `/tmp`, `/var/tmp`, and `/dev/shm`, `NOPASSWD: ALL`, `/etc/ld.so.preload`, SUID/SGID files in temp paths, world-writable cron/crontab/unit files, cron remote script pipes and temp-dir execution (filenames only), web-root `.git` directories and SQL dumps (`*.sql`, `*.sql.gz`, `*.dump`), world-readable `.env`/`.env.*` files (excluding `.example`, `.sample`, `.template`), `chmod 777` paths in web/app roots, systemd `EnvironmentFile` permissions (secret-like key names only for `/etc/default/*` and `/etc/sysconfig/*`), `.ssh` directory, `authorized_keys`, SSH private key, and host key permissions, user cloud/DB/CLI credential files, and world-readable TLS private keys.
+- Applications and web roots: exposed `.svn`/`.hg` directories, `phpinfo.php` and config/env backups, private keys inside `/var/www`, SQLite databases in public docroots, WordPress `wp-config.php` permissions and `WP_DEBUG`, PHP web SAPI `php.ini` (`allow_url_include`, `display_errors`, `expose_php`), and debug/development mode flags in `.env` files (`APP_DEBUG`, `DEBUG`, `FLASK_DEBUG`, `NODE_ENV`, `APP_ENV`, `RAILS_ENV`, never echoing secret values).
+- Kernel, MAC, and SSH: `sysctl` baseline (including `tcp_syncookies`, protected links/FIFOs/regular files, `unprivileged_bpf_disabled`, `randomize_va_space`, `accept_source_route`), `/dev/shm` and separate `/tmp`/`/var/tmp` mount options, AppArmor/SELinux status, and context-aware OpenSSH (`sshd -t`, `sshd -T` including `PermitEmptyPasswords no`, `AuthorizedKeysCommand`, forced `command=` entries, PQ KEX via `ssh -Q kex`, `authorized_keys` strength including OpenSSH 10.6+ `mldsa44-ed25519`, public password-auth failures, quiet on Tailscale-only hosts).
+- Network, firewalls, and proxies: `nftables`, `ufw`, `firewalld`, standalone `iptables`, conflicting active/enabled/installed firewall managers (including `iptables-legacy` alongside `nftables` and third-party managers like `shorewall`, `ferm`, `csf`, `firehol`, `arno-iptables-firewall`, `awall`), dual-stack IPv6 gaps (`ufw` `IPV6=no`, `nftables` missing `inet`/`ip6` input drop), `--prefer-firewall` guidance favoring `nftables`, CDN origin-bypass checks (populated sets, no open 80/443 rules, guarded real-IP headers), Tailscale (`1.106+` `hybrid-pq` ML-KEM-768 + X25519 check and `TS_SSH_DISABLE_FORWARDING=1`), WireGuard, `fail2ban`/`crowdsec`, wildcard listeners (`:2375`, `:2019`, `:5900`, `:10250`, `:23`, `:21`, `:69`, `:445`, `:2049`, `:873`, `:5601`, `:8086`, DB/broker ports, `:11434`, `:8888`, `:6333`, `:6334`, `:19530`, `:8188`, `:9090`, `:9093`, `:9100`, public `:22`), insecure NFS `/etc/exports`, missing DNS nameservers in `/etc/resolv.conf`, HAProxy (including unauthenticated stats), Nginx (including off-by-slash `alias` traversal, `autoindex on`, unguarded `stub_status`, missing dotfile deny), Caddy, Traefik, Apache (including `Options Indexes`, unguarded `server-status`/`server-info`), and Vinyl Cache 9 / legacy Varnish.
 - Databases (read-only, PQ TLS 1.3): PostgreSQL, MySQL/MariaDB, ClickHouse, Redis/Valkey, Dragonfly, MongoDB, Memcached, and Elasticsearch/OpenSearch, never echoing secrets.
-- Containers and service inventory: Docker and root/rootless Podman (running and stopped, never reading `Config.Env`), runtime socket mounts, sensitive host RW bind mounts, dangerous `CapAdd`, `seccomp=unconfined`/`apparmor=unconfined`, host PID/IPC namespaces, wildcard DB/AI ports, `/var/run/docker.sock` permissions, non-root `docker` group members, systemd system/user units, AI/ML service classification, proxy route correlation, package ownership, custom binary SHA-256 hashes and Go build metadata, language lockfiles/SBOMs, and cron/timers.
-- Logging and readiness: `auditd` rules, persistent `systemd-journald` storage, active log shippers, FIM tools (`aide`, `wazuh-agent`, `tripwire`), NTP sync, backup timers and failed backup units, Prometheus `node_exporter` sandboxing, and optional systemd timers.
+- Containers and service inventory: Docker and root/rootless Podman (running and stopped, never reading `Config.Env`), runtime socket mounts, sensitive host RW bind mounts, dangerous `CapAdd`, `seccomp=unconfined`/`apparmor=unconfined`, host PID/IPC/network namespaces, unhealthy or restart-looping containers, missing restart policy on exposed containers, missing memory limits and unpinned `:latest` tags (info), Docker daemon `json-file` log rotation (`max-size`), world-readable compose files with hardcoded secret-like keys (never echoing values), wildcard DB/AI ports, `/var/run/docker.sock` permissions, non-root `docker` group members, systemd system/user units, AI/ML service classification, proxy route correlation, package ownership, custom binary SHA-256 hashes and Go build metadata, language lockfiles/SBOMs, and cron/timers.
+- Logging and readiness: `auditd` rules, persistent `systemd-journald` storage, oversized non-journal log files (>= 500 MiB allocated) in `/var/log`, `logrotate` presence, active log shippers, FIM tools (`aide`, `wazuh-agent`, `tripwire`), NTP sync, backup timers and failed backup units, Prometheus `node_exporter` sandboxing, and optional systemd timers.
 - Opt-in network checks and reporting: OSV CVE scanning (`--check-cves` against `https://api.osv.dev` for host distro packages and discovered lockfiles: `package-lock.json`, `requirements.txt`, `go.mod`, `Cargo.lock`, `poetry.lock`, `uv.lock`, `composer.lock`, `Gemfile.lock`), CISA KEV and FIRST EPSS enrichment (`--check-kev-epss`), upstream checks (`--check-upstream`), direct-origin probes (`--probe-origin`), JSON/Markdown output, state diffs, exceptions, and recursive secret redaction.
 
 </details>
@@ -33,7 +34,13 @@ chmod +x audit.sh
 sudo ./audit.sh --fix                       # apply safe, idempotent fixes only (needs root)
 ```
 
-Run over SSH without copying files onto the server:
+Run remotely over SSH (streams the multi-file scripts and removes the temp directory on exit):
+
+```bash
+tar cz -C skills/server-audit/scripts . | ssh root@<host> 'd=$(mktemp -d); trap "rm -rf \"$d\"" EXIT; tar xz -C "$d" && bash "$d/audit.sh"'
+```
+
+Or download the standalone single-file `audit.sh` bundle from GitHub Releases (with `SHA256SUMS`) and pipe it over SSH:
 
 ```bash
 ssh root@<host> 'tr -d "\r" | bash -s' < audit.sh
@@ -50,6 +57,7 @@ ssh root@<host> 'tr -d "\r" | bash -s' < audit.sh
 ./audit.sh --exceptions exceptions.json --state-file state.json   # apply approved exceptions with expiry
 ./audit.sh --only-db                                              # audit only database sockets and data stores
 ./audit.sh --skip-db                                              # skip database and data-store audits
+./audit.sh --prefer-firewall <nftables|iptables|ufw|firewalld>    # set preferred host firewall manager
 ./audit.sh --check-upstream                                       # compare installed versions against official upstream sites
 ./audit.sh --check-cves                                           # query OSV for unpatched distro and lockfile CVEs
 ./audit.sh --check-cves --check-kev-epss --cve-max-packages 0     # add CISA KEV/EPSS, scan all packages
@@ -60,8 +68,8 @@ ssh root@<host> 'tr -d "\r" | bash -s' < audit.sh
 
 ## Safe fixes (`--fix`)
 
-- Applies: `/etc/sysctl.d/99-hardening.conf` (matching all live checks) plus `sysctl --system`, `/etc/ssh/sshd_config.d/99-hardening.conf` (keeps `rsa-sha2-512/256` or ECDSA in `PubkeyAcceptedAlgorithms` when active in `authorized_keys`, rolls back on `sshd -t` failure), `TS_SSH_DISABLE_FORWARDING=1` in `/etc/default/tailscaled`, HAProxy systemd sandboxing drop-in without restarting HAProxy, `chmod o-rwx` on world-readable `.env`/`.env.*` files, and `chmod 0600` on loose SSH private keys and user cloud/DB/CLI credential files.
-- Never modifies: firewall rules, reverse proxy configs, database configs, TLS private key permissions, or major/minor HAProxy branch upgrades.
+- Applies: `/etc/sysctl.d/99-hardening.conf` (matching all live checks) plus `sysctl --system`, `/etc/ssh/sshd_config.d/99-hardening.conf` (keeps `rsa-sha2-512/256` or ECDSA in `PubkeyAcceptedAlgorithms` when active in `authorized_keys`, rolls back on `sshd -t` failure), `TS_SSH_DISABLE_FORWARDING=1` in `/etc/default/tailscaled`, HAProxy systemd sandboxing drop-in without restarting HAProxy, `chmod o-rwx` on world-readable `.env`/`.env.*` files, `chmod 0700` on loose `.ssh` directories, `chmod go-w` on writable `authorized_keys`, and `chmod 0600` on loose SSH private keys and user cloud/DB/CLI credential files.
+- Never modifies: firewall rules, reverse proxy configs, database configs, PHP/app configs, TLS private key permissions, or major/minor HAProxy branch upgrades.
 
 ## Exit codes
 
@@ -107,9 +115,9 @@ Accepted exceptions stay visible in reports (`status: accepted_exception`) and d
 
 ## Agent skill
 
-Ships `skills/server-audit/SKILL.md` (`/server-audit`), compatible with Antigravity, Claude Code, Codex, Cursor, and Gemini CLI.
+Ships `skills/server-audit/SKILL.md` (`/server-audit`) with a bundled copy of `audit.sh` at `skills/server-audit/scripts/audit.sh`, compatible with Antigravity, Claude Code, Codex, Cursor, and Gemini CLI.
 
-Install with `skills`:
+Install with `skills` (works offline immediately after install):
 
 ```bash
 npx skills add ametysti/server-audit
@@ -124,6 +132,15 @@ Or copy `skills/server-audit/` into `.agents/skills/` (workspace), `~/.gemini/co
 /server-audit --db                   # databases and data stores only
 /server-audit --diff state.json      # compare against a saved state file
 /server-audit --fix                  # read-only first, waits for approval before --fix
+```
+
+## Development and tests
+
+Editable source lives directly in `skills/server-audit/scripts/` (`audit.sh`, `core.sh`, `helpers_py.sh`, `checks/*.sh`, `report.sh`, and `py/*.py`). Root `audit.sh` is a 4-line launcher. Standalone single-file bundles are built for GitHub Releases with `scripts/build.sh` (into gitignored `dist/`):
+
+```bash
+bash tests/test_audit.sh --smoke              # syntax, hygiene, unit tests, release bundle + smoke tests
+bash scripts/build.sh --out dist/audit.sh     # build standalone single-file release bundle
 ```
 
 ## License

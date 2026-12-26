@@ -1,0 +1,531 @@
+run_vpn_firewall_checks() {
+    # VPN, intrusion prevention, and firewall (evaluated before OpenSSH so SSH_TAILSCALE_ONLY is accurate)
+    set_category "vpn"
+    HAS_TAILSCALE="false"
+    HAS_VPN="false"
+    if command -v tailscale >/dev/null 2>&1; then
+        HAS_TAILSCALE="true"
+        HAS_VPN="true"
+        TS_VER_RAW="$(tailscale version 2>/dev/null || true)"
+        TS_CLI_VER=""
+        TS_DAEMON_VER=""
+        while IFS= read -r _ts_line; do
+            [[ -z "$_ts_line" ]] && continue
+            if [[ -z "$TS_CLI_VER" ]]; then
+                TS_CLI_VER="$_ts_line"
+            elif [[ "$_ts_line" =~ [Dd]aemon[[:space:]]+[Vv]ersion:[[:space:]]*([^[:space:]]+) ]]; then
+                TS_DAEMON_VER="${BASH_REMATCH[1]}"
+            fi
+        done <<< "$TS_VER_RAW"
+        TS_CHECK_VER="${TS_DAEMON_VER:-$TS_CLI_VER}"
+
+        TS_ACTIVE="false"
+        if command -v systemctl >/dev/null 2>&1 || command -v rc-service >/dev/null 2>&1; then
+            svc_is_active tailscaled && TS_ACTIVE="true"
+        elif command -v pgrep >/dev/null 2>&1 && pgrep -x tailscaled >/dev/null 2>&1; then
+            TS_ACTIVE="true"
+        fi
+
+        TS_STATUS_OK="false"
+        TS_BACKEND_STATE=""
+        TS_ACTIVE_PEERS=0
+        TS_PQ_PEERS=0
+        TS_CLASSICAL_PEERS=0
+        if [[ "$TS_ACTIVE" == "true" ]]; then
+            TS_STATUS_JSON="$(tailscale status --json 2>/dev/null || true)"
+            TS_STATUS_VERBOSE="$(tailscale status --verbose 2>/dev/null || true)"
+            if [[ "$HAS_PYTHON3" == "true" && -n "$TS_STATUS_JSON" ]]; then
+                TS_PARSE_OUT="$(printf '%s\n@@SA_TS_VERBOSE@@\n%s\n' "$TS_STATUS_JSON" "$TS_STATUS_VERBOSE" | run_py_module tailscale_parse.py 2>/dev/null || true)"
+                if [[ -n "$TS_PARSE_OUT" ]]; then
+                    IFS=$'\t' read -r _ts_jver _ts_jstate _ts_jact _ts_jpq _ts_jcl <<< "$TS_PARSE_OUT"
+                    [[ -n "${_ts_jver:-}" ]] && TS_CHECK_VER="$_ts_jver"
+                    TS_BACKEND_STATE="${_ts_jstate:-}"
+                    TS_ACTIVE_PEERS="${_ts_jact:-0}"
+                    TS_PQ_PEERS="${_ts_jpq:-0}"
+                    TS_CLASSICAL_PEERS="${_ts_jcl:-0}"
+                    TS_STATUS_OK="true"
+                fi
+            fi
+            if [[ "$TS_STATUS_OK" != "true" && -n "$TS_STATUS_VERBOSE" ]]; then
+                while IFS= read -r _ts_vline; do
+                    [[ "$_ts_vline" == *"active;"* ]] || continue
+                    TS_ACTIVE_PEERS=$((TS_ACTIVE_PEERS + 1))
+                    if [[ "${_ts_vline,,}" == *"hybrid-pq"* ]]; then
+                        TS_PQ_PEERS=$((TS_PQ_PEERS + 1))
+                    else
+                        TS_CLASSICAL_PEERS=$((TS_CLASSICAL_PEERS + 1))
+                    fi
+                done <<< "$TS_STATUS_VERBOSE"
+                TS_STATUS_OK="true"
+            fi
+        fi
+
+        info "Tailscale: ${TS_CHECK_VER:-unknown}"
+        if [[ "$TS_ACTIVE" == "true" ]]; then
+            pass "tailscaled is active"
+        else
+            warn "tailscaled is not active"
+        fi
+
+        if [[ -z "$TS_CHECK_VER" || "$TS_CHECK_VER" == "unknown" ]]; then
+            info "Could not determine Tailscale version to verify hybrid-pq (1.106+) support" "vpn.tailscale.pq_unknown" "tailscale"
+        elif ! is_tailscale_pq_capable "$TS_CHECK_VER"; then
+            warn "Tailscale ${TS_CHECK_VER} lacks native post-quantum key exchange (requires 1.106+ for ML-KEM-768 + X25519 hybrid-pq)" "vpn.tailscale.pq_unsupported" "tailscale" "Upgrade Tailscale to 1.106+ on this host and peers for native hybrid-pq tunnels" "manual" "true"
+        elif [[ "$TS_ACTIVE" != "true" ]]; then
+            info "Tailscale ${TS_CHECK_VER} supports native hybrid-pq (ML-KEM-768 + X25519), but tailscaled is not active" "vpn.tailscale.pq_inactive" "tailscale"
+        elif [[ "$TS_STATUS_OK" != "true" ]]; then
+            pass "Tailscale ${TS_CHECK_VER} supports native hybrid-pq (ML-KEM-768 + X25519)" "vpn.tailscale.pq_capable" "tailscale"
+            info "Could not inspect live Tailscale peer status for hybrid-pq negotiation (verify with: tailscale status --verbose)"
+            record_partial "vpn" "tailscale_status_unavailable" "Unable to read tailscale status to verify live hybrid-pq peer handshakes"
+        elif [[ -n "$TS_BACKEND_STATE" && "$TS_BACKEND_STATE" != "Running" ]]; then
+            info "Tailscale ${TS_CHECK_VER} supports native hybrid-pq (ML-KEM-768 + X25519), but backend state is ${TS_BACKEND_STATE}" "vpn.tailscale.pq_not_running" "tailscale"
+        elif [[ "$TS_ACTIVE_PEERS" -eq 0 ]]; then
+            pass "Tailscale ${TS_CHECK_VER} supports native hybrid-pq (ML-KEM-768 + X25519); no active peer tunnels at audit time" "vpn.tailscale.pq_capable_idle" "tailscale"
+        elif [[ "$TS_CLASSICAL_PEERS" -eq 0 && "$TS_PQ_PEERS" -gt 0 ]]; then
+            pass "Tailscale ${TS_CHECK_VER} uses hybrid-pq (ML-KEM-768 + X25519) on all ${TS_PQ_PEERS}/${TS_ACTIVE_PEERS} active peer tunnel(s)" "vpn.tailscale.pq_active" "tailscale"
+        else
+            warn "Tailscale ${TS_CHECK_VER} has ${TS_CLASSICAL_PEERS}/${TS_ACTIVE_PEERS} active peer tunnel(s) falling back to classical WireGuard (${TS_PQ_PEERS} hybrid-pq)" "vpn.tailscale.pq_fallback" "tailscale" "Upgrade remaining peers to Tailscale 1.106+ so all active tunnels negotiate ML-KEM-768 + X25519 hybrid-pq" "manual" "true"
+        fi
+
+        if [[ -f /etc/default/tailscaled ]] && grep -q '^TS_SSH_DISABLE_FORWARDING=1$' /etc/default/tailscaled; then
+            pass "TS_SSH_DISABLE_FORWARDING=1 set"
+        elif [[ "$DO_FIX" == "true" ]]; then
+            mkdir -p /etc/default
+            if [[ ! -f /etc/default/tailscaled ]]; then
+                printf 'PORT="41641"\nFLAGS=""\nTS_SSH_DISABLE_FORWARDING=1\n' > /etc/default/tailscaled
+            else
+                printf '\nTS_SSH_DISABLE_FORWARDING=1\n' >> /etc/default/tailscaled
+            fi
+            chmod 0644 /etc/default/tailscaled
+            systemctl restart tailscaled 2>/dev/null || true
+            pass "Enabled TS_SSH_DISABLE_FORWARDING=1 and restarted tailscaled"
+        else
+            warn "TS_SSH_DISABLE_FORWARDING=1 missing from /etc/default/tailscaled"
+        fi
+    fi
+
+    if command -v wg >/dev/null 2>&1; then
+        WG_IFACES="$(wg show interfaces 2>/dev/null || true)"
+        if [[ -n "$WG_IFACES" ]]; then
+            HAS_VPN="true"
+            info "WireGuard active interface(s): $WG_IFACES"
+        fi
+    fi
+
+    HAS_IPS="false"
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-active --quiet fail2ban 2>/dev/null; then
+            HAS_IPS="true"
+            pass "fail2ban is active"
+        elif systemctl is-active --quiet crowdsec 2>/dev/null; then
+            HAS_IPS="true"
+            pass "crowdsec is active"
+        fi
+    fi
+
+    # Firewall auto-detection and conflict checks (read-only even with --fix)
+    set_category "firewall"
+    FW_DEFAULT_DROP="false"
+    HAS_CDN_SETS="false"
+    FW_CDN_RESTRICTED="false"
+    FW_OPEN_WEB="false"
+    FW_PUBLIC_SSH="false"
+    FW_TS_SSH="false"
+    IP6_ADDRS="$(ip -6 addr show scope global 2>/dev/null || true)"
+
+    FW_SYS_UNITS=""
+    if command -v systemctl >/dev/null 2>&1; then
+        FW_SYS_UNITS="$(systemctl list-unit-files nftables.service iptables.service ip6tables.service netfilter-persistent.service 2>/dev/null || true)"
+    fi
+
+    FW_NFT_INSTALLED="false"
+    FW_NFT_ENABLED="false"
+    FW_NFT_ACTIVE="false"
+    if command -v nft >/dev/null 2>&1; then
+        if grep -qE '^nftables\.service[[:space:]]' <<< "$FW_SYS_UNITS" || [[ -f /etc/init.d/nftables || -f /etc/nftables.conf ]]; then
+            FW_NFT_INSTALLED="true"
+        fi
+        svc_is_enabled nftables && FW_NFT_ENABLED="true"
+        svc_is_active nftables && FW_NFT_ACTIVE="true"
+    fi
+
+    FW_UFW_INSTALLED="false"
+    FW_UFW_ENABLED="false"
+    FW_UFW_ACTIVE="false"
+    if command -v ufw >/dev/null 2>&1; then
+        FW_UFW_INSTALLED="true"
+        svc_is_enabled ufw && FW_UFW_ENABLED="true"
+        if [[ "$IS_ROOT" == "true" ]]; then
+            UFW_PROBE_OUT="$(ufw status 2>/dev/null || true)"
+            if grep -qi '^Status: active' <<< "$UFW_PROBE_OUT"; then
+                FW_UFW_ACTIVE="true"
+            fi
+        elif svc_is_active ufw; then
+            if [[ -r /etc/ufw/ufw.conf ]]; then
+                UFW_CONF_RAW="$(cat /etc/ufw/ufw.conf 2>/dev/null || true)"
+                if grep -qiE '^ENABLED=yes' <<< "$UFW_CONF_RAW"; then
+                    FW_UFW_ACTIVE="true"
+                fi
+            else
+                FW_UFW_ACTIVE="true"
+            fi
+        fi
+    fi
+
+    FW_FWD_INSTALLED="false"
+    FW_FWD_ENABLED="false"
+    FW_FWD_ACTIVE="false"
+    if command -v firewall-cmd >/dev/null 2>&1; then
+        FW_FWD_INSTALLED="true"
+        svc_is_enabled firewalld && FW_FWD_ENABLED="true"
+        svc_is_active firewalld && FW_FWD_ACTIVE="true"
+    fi
+
+    FW_IPT_INSTALLED="false"
+    FW_IPT_ENABLED="false"
+    FW_IPT_ACTIVE="false"
+    FW_IPT_BACKEND="unknown"
+    if command -v netfilter-persistent >/dev/null 2>&1 || [[ -f /usr/share/netfilter-persistent/plugins.d/15-ip4tables || -f /etc/init.d/iptables ]] || grep -qE '^(iptables|ip6tables|netfilter-persistent)\.service[[:space:]]' <<< "$FW_SYS_UNITS"; then
+        FW_IPT_INSTALLED="true"
+    fi
+    if svc_is_enabled netfilter-persistent || svc_is_enabled iptables || svc_is_enabled ip6tables; then
+        FW_IPT_ENABLED="true"
+    fi
+    if svc_is_active netfilter-persistent || svc_is_active iptables || svc_is_active ip6tables; then
+        FW_IPT_ACTIVE="true"
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        IPT_VER_RAW="$(iptables --version 2>/dev/null || true)"
+        if grep -qi 'nf_tables' <<< "$IPT_VER_RAW"; then
+            FW_IPT_BACKEND="nf_tables"
+        elif grep -qi 'legacy' <<< "$IPT_VER_RAW"; then
+            FW_IPT_BACKEND="legacy"
+        fi
+        if [[ "$IS_ROOT" == "true" && "$FW_NFT_ACTIVE" != "true" && "$FW_UFW_ACTIVE" != "true" && "$FW_FWD_ACTIVE" != "true" && "$FW_IPT_ACTIVE" != "true" ]]; then
+            IPT_PROBE="$(iptables -S INPUT 2>/dev/null || true)"
+            IP6T_PROBE="$(ip6tables -S INPUT 2>/dev/null || true)"
+            if grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT ' <<< "$IPT_PROBE"$'\n'"$IP6T_PROBE"; then
+                FW_IPT_ACTIVE="true"
+            fi
+        fi
+    fi
+
+    FW_OTHER_INSTALLED=()
+    FW_OTHER_ENABLED=()
+    FW_OTHER_ACTIVE=()
+    for _fw_mgr in shorewall ferm csf firehol arno-iptables-firewall awall; do
+        _fw_inst="false"
+        _fw_en="false"
+        _fw_act="false"
+        if command -v "$_fw_mgr" >/dev/null 2>&1 || [[ "$_fw_mgr" == "csf" && -f /etc/csf/csf.conf ]]; then
+            _fw_inst="true"
+        fi
+        if [[ "$_fw_mgr" != "awall" ]]; then
+            if svc_is_enabled "$_fw_mgr" || ([[ "$_fw_mgr" == "shorewall" ]] && svc_is_enabled shorewall6); then
+                _fw_en="true"
+            fi
+            if svc_is_active "$_fw_mgr" || ([[ "$_fw_mgr" == "shorewall" ]] && svc_is_active shorewall6); then
+                _fw_act="true"
+            fi
+        fi
+        [[ "$_fw_inst" == "true" ]] && FW_OTHER_INSTALLED+=("$_fw_mgr")
+        [[ "$_fw_en" == "true" ]] && FW_OTHER_ENABLED+=("$_fw_mgr")
+        [[ "$_fw_act" == "true" ]] && FW_OTHER_ACTIVE+=("$_fw_mgr")
+    done
+
+    FW_ACTIVE_LIST=()
+    [[ "$FW_NFT_ACTIVE" == "true" ]] && FW_ACTIVE_LIST+=("nftables")
+    [[ "$FW_UFW_ACTIVE" == "true" ]] && FW_ACTIVE_LIST+=("ufw")
+    [[ "$FW_FWD_ACTIVE" == "true" ]] && FW_ACTIVE_LIST+=("firewalld")
+    [[ "$FW_IPT_ACTIVE" == "true" ]] && FW_ACTIVE_LIST+=("iptables")
+    for _fw_m in "${FW_OTHER_ACTIVE[@]}"; do
+        FW_ACTIVE_LIST+=("$_fw_m")
+    done
+
+    FW_ENABLED_LIST=()
+    [[ "$FW_NFT_ENABLED" == "true" ]] && FW_ENABLED_LIST+=("nftables")
+    [[ "$FW_UFW_ENABLED" == "true" ]] && FW_ENABLED_LIST+=("ufw")
+    [[ "$FW_FWD_ENABLED" == "true" ]] && FW_ENABLED_LIST+=("firewalld")
+    [[ "$FW_IPT_ENABLED" == "true" ]] && FW_ENABLED_LIST+=("iptables")
+    for _fw_m in "${FW_OTHER_ENABLED[@]}"; do
+        FW_ENABLED_LIST+=("$_fw_m")
+    done
+
+    FW_PRIMARY="none"
+    if [[ "${#FW_ACTIVE_LIST[@]}" -gt 0 ]]; then
+        FW_PRIMARY="${FW_ACTIVE_LIST[0]}"
+    fi
+
+    FW_EXTRA_INSTALLED=()
+    if [[ "$FW_NFT_INSTALLED" == "true" && "$FW_NFT_ACTIVE" != "true" ]]; then
+        # firewalld depends on the nftables package with nftables.service disabled
+        if ! [[ "$FW_FWD_ACTIVE" == "true" && "$FW_NFT_ENABLED" != "true" && "${#FW_ACTIVE_LIST[@]}" -eq 1 ]]; then
+            FW_EXTRA_INSTALLED+=("nftables")
+        fi
+    fi
+    [[ "$FW_UFW_INSTALLED" == "true" && "$FW_UFW_ACTIVE" != "true" ]] && FW_EXTRA_INSTALLED+=("ufw")
+    [[ "$FW_FWD_INSTALLED" == "true" && "$FW_FWD_ACTIVE" != "true" ]] && FW_EXTRA_INSTALLED+=("firewalld")
+    [[ "$FW_IPT_INSTALLED" == "true" && "$FW_IPT_ACTIVE" != "true" ]] && FW_EXTRA_INSTALLED+=("iptables")
+    for _fw_m in "${FW_OTHER_INSTALLED[@]}"; do
+        _fw_is_act="false"
+        for _fw_a in "${FW_OTHER_ACTIVE[@]}"; do
+            [[ "$_fw_m" == "$_fw_a" ]] && _fw_is_act="true"
+        done
+        [[ "$_fw_is_act" != "true" ]] && FW_EXTRA_INSTALLED+=("$_fw_m")
+    done
+
+    FW_LEGACY_CONFLICT="false"
+    if [[ "${#FW_ACTIVE_LIST[@]}" -gt 1 ]]; then
+        _fw_joined="${FW_ACTIVE_LIST[*]}"
+        _fw_joined="${_fw_joined// /, }"
+        fail "Multiple active firewall managers detected (${_fw_joined}); conflicting rulesets can drop or bypass traffic" "firewall.manager_conflict.active" "firewall" "Keep a single firewall manager (nftables recommended) and disable/remove the others" "manual" "true"
+    fi
+    if [[ "${#FW_ENABLED_LIST[@]}" -gt 1 ]]; then
+        _fw_joined="${FW_ENABLED_LIST[*]}"
+        _fw_joined="${_fw_joined// /, }"
+        fail "Multiple firewall managers enabled at boot (${_fw_joined}); reboot may cause race conditions or flushed rules" "firewall.manager_conflict.enabled" "firewall" "Disable unused firewall services so only one starts at boot (nftables recommended)" "manual" "true"
+    fi
+    if [[ "$FW_NFT_ACTIVE" == "true" && "$IS_ROOT" == "true" ]]; then
+        _leg_rules=""
+        if command -v iptables-legacy >/dev/null 2>&1; then
+            _leg_rules+="$(iptables-legacy -S 2>/dev/null || true)"$'\n'
+        elif [[ "$FW_IPT_BACKEND" == "legacy" ]]; then
+            _leg_rules+="$(iptables -S 2>/dev/null || true)"$'\n'
+        fi
+        if command -v ip6tables-legacy >/dev/null 2>&1; then
+            _leg_rules+="$(ip6tables-legacy -S 2>/dev/null || true)"$'\n'
+        elif command -v ip6tables >/dev/null 2>&1; then
+            _ip6t_ver="$(ip6tables --version 2>/dev/null || true)"
+            if grep -qi 'legacy' <<< "$_ip6t_ver"; then
+                _leg_rules+="$(ip6tables -S 2>/dev/null || true)"$'\n'
+            fi
+        fi
+        if grep -qE '^-P (INPUT|FORWARD|OUTPUT) (DROP|REJECT)$|^-A ' <<< "$_leg_rules"; then
+            FW_LEGACY_CONFLICT="true"
+            fail "Active iptables-legacy rules detected alongside nftables; packets traverse both legacy xtables and nftables hooks independently" "firewall.iptables_legacy_conflict" "firewall" "Migrate legacy iptables rules into nftables and flush/remove legacy iptables rules" "manual" "true"
+        fi
+    fi
+    if [[ "${#FW_ACTIVE_LIST[@]}" -ge 1 && "${#FW_EXTRA_INSTALLED[@]}" -gt 0 ]]; then
+        _fw_extra="${FW_EXTRA_INSTALLED[*]}"
+        _fw_extra="${_fw_extra// /, }"
+        warn "Additional firewall manager(s) installed alongside ${FW_PRIMARY} (${_fw_extra}); remove unused managers to prevent accidental conflicts" "firewall.manager_conflict.installed" "firewall" "Remove unused firewall manager packages and keep only ${FW_PRIMARY}" "manual" "true"
+    fi
+    if [[ "${#FW_ACTIVE_LIST[@]}" -eq 1 && "${#FW_ENABLED_LIST[@]}" -le 1 && "${#FW_EXTRA_INSTALLED[@]}" -eq 0 && "$FW_LEGACY_CONFLICT" != "true" ]]; then
+        pass "Single firewall manager active (${FW_PRIMARY}); no conflicting firewall managers detected" "firewall.manager.single" "firewall"
+    fi
+
+    if [[ "$FW_NFT_ACTIVE" == "true" ]]; then
+        pass "nftables service is active"
+        if [[ "$IS_ROOT" != "true" ]]; then
+            info "Skipping nft ruleset inspection (run as root to inspect nftables)"
+            record_skipped "nftables_ruleset" "requires root privileges"
+            record_partial "firewall" "requires_root" "nftables active but ruleset inspection requires root"
+        else
+            NFT_RULESET="$(nft list ruleset 2>/dev/null || true)"
+            NFT_SETS_RAW="$(nft list sets 2>/dev/null || true)"
+            NFT_CDN_LIST="$(awk '/^table / {fam=$2; tbl=$3} /^[[:space:]]+set / {sname=$2; if (tolower(sname) ~ /(cf|cloudflare|bunny|fastly|cloudfront|cdn|akamai)/) print fam, tbl, sname}' <<< "$NFT_SETS_RAW" || true)"
+            if [[ -n "$NFT_CDN_LIST" ]]; then
+                local_fam="" local_tbl="" local_sname=""
+                while read -r local_fam local_tbl local_sname; do
+                    [[ -z "$local_sname" ]] && continue
+                    HAS_CDN_SETS="true"
+                    NFT_SET_BODY="$(nft list set "$local_fam" "$local_tbl" "$local_sname" 2>/dev/null || true)"
+                    if grep -q 'elements = {' <<< "$NFT_SET_BODY"; then
+                        pass "nftables CDN set ${local_sname} is populated"
+                    else
+                        warn "nftables CDN set ${local_sname} is empty"
+                    fi
+                done <<< "$NFT_CDN_LIST"
+            fi
+
+            NFT_IN="$(nft list chain inet firewall input 2>/dev/null || true)"
+            NFT_WEB_SCOPE="$NFT_IN"
+            if [[ -n "$NFT_IN" ]]; then
+                if grep -q 'policy drop;' <<< "$NFT_IN"; then
+                    FW_DEFAULT_DROP="true"
+                    pass "nftables inet firewall input policy is drop"
+                else
+                    fail "nftables inet firewall input policy is not drop"
+                fi
+                if grep -q 'ct state invalid drop' <<< "$NFT_IN"; then
+                    pass "nftables drops invalid conntrack state"
+                else
+                    warn "nftables missing 'ct state invalid drop'"
+                fi
+                if [[ "$HAS_TAILSCALE" == "true" ]]; then
+                    if grep -qE 'iifname "tailscale0" accept$' <<< "$NFT_IN"; then
+                        warn "nftables allows blanket traffic on tailscale0"
+                    else
+                        pass "nftables restricts tailscale0 traffic"
+                    fi
+                fi
+                if grep -q 'inet6 ' <<< "$IP6_ADDRS"; then
+                    if grep -q 'nd-neighbor-solicit' <<< "$NFT_IN"; then
+                        pass "nftables includes IPv6 NDP rules"
+                    else
+                        warn "Global IPv6 present but nftables input chain lacks nd-neighbor-solicit"
+                    fi
+                fi
+                NFT_FWD="$(nft list chain inet firewall forward 2>/dev/null || true)"
+                if [[ -n "$NFT_FWD" ]]; then
+                    if grep -q 'policy drop;' <<< "$NFT_FWD"; then
+                        pass "nftables inet firewall forward policy is drop"
+                    else
+                        warn "nftables inet firewall forward policy is not drop"
+                    fi
+                else
+                    info "nftables inet firewall forward chain not defined"
+                fi
+            else
+                NFT_WEB_SCOPE="$NFT_RULESET"
+                if grep -qE 'hook input .*policy drop;' <<< "$NFT_RULESET"; then
+                    FW_DEFAULT_DROP="true"
+                    pass "nftables has an input chain with policy drop"
+                else
+                    warn "nftables active but no input chain with policy drop found"
+                fi
+            fi
+
+            # Check CDN-only HTTP/HTTPS ingress and SSH exposure
+            while IFS= read -r rule_line; do
+                [[ -z "$rule_line" ]] && continue
+                grep -qE '\baccept\b' <<< "$rule_line" || continue
+                if grep -qE 'tcp dport (\{[^}]*\b22\b|22\b)' <<< "$rule_line"; then
+                    if grep -qE 'iif(name)? "tailscale0"' <<< "$rule_line"; then
+                        FW_TS_SSH="true"
+                    elif ! grep -qE 'iif(name)? "(lo|wg[0-9]*)"' <<< "$rule_line"; then
+                        FW_PUBLIC_SSH="true"
+                    fi
+                fi
+                grep -qE 'iif(name)? "(lo|tailscale0|wg[0-9]*)"' <<< "$rule_line" && continue
+                if grep -qE 'tcp dport (\{[^}]*\b(80|443)\b|(80|443)\b)' <<< "$rule_line"; then
+                    if grep -qE '(ip|ip6) saddr ' <<< "$rule_line"; then
+                        FW_CDN_RESTRICTED="true"
+                    else
+                        FW_OPEN_WEB="true"
+                    fi
+                fi
+            done <<< "$NFT_WEB_SCOPE"
+
+            if [[ "$HAS_CDN_SETS" == "true" && "$FW_OPEN_WEB" == "true" ]]; then
+                fail "CDN bypass in nftables: unrestricted port 80/443 accept rule exists alongside CDN sets"
+            elif [[ "$HAS_CDN_SETS" == "true" && "$FW_CDN_RESTRICTED" == "true" && "$FW_OPEN_WEB" == "false" ]]; then
+                pass "nftables restricts HTTP/HTTPS ingress strictly to source IP sets (no open 80/443 bypass)"
+            fi
+            if grep -q 'inet6 ' <<< "$IP6_ADDRS"; then
+                if ! grep -qE 'table (inet|ip6) ' <<< "$NFT_RULESET" || ! awk '/^table (inet|ip6) /{in6=1} /^table ip /{in6=0} in6 && /hook input .*policy drop;/{found=1} END{exit(found?0:1)}' <<< "$NFT_RULESET"; then
+                    fail "Global IPv6 present but nftables lacks an inet or ip6 input chain with policy drop (IPv6 traffic is unfiltered)" "firewall.nftables_ipv6_unfiltered" "firewall" "Use a dual-stack table inet firewall input chain with policy drop" "manual" "true"
+                fi
+            fi
+        fi
+    elif [[ "$FW_UFW_ACTIVE" == "true" ]]; then
+        if [[ "$IS_ROOT" != "true" ]]; then
+            info "ufw installed; run as root to inspect rules"
+            record_skipped "ufw_rules" "requires root privileges"
+            record_partial "firewall" "requires_root" "ufw active but rules inspection requires root"
+        else
+            UFW_OUT="$(ufw status verbose 2>/dev/null || true)"
+            if grep -qi '^Status: active' <<< "$UFW_OUT"; then
+                pass "ufw is active"
+                if grep -qiE '^Default: (deny|reject) \(incoming\)' <<< "$UFW_OUT"; then
+                    FW_DEFAULT_DROP="true"
+                    pass "ufw defaults to deny/reject incoming"
+                else
+                    warn "ufw default incoming policy is not deny/reject"
+                fi
+                if grep -q 'inet6 ' <<< "$IP6_ADDRS" && [[ -r /etc/default/ufw ]] && grep -q '^IPV6=no' /etc/default/ufw; then
+                    fail "Global IPv6 present but ufw has IPV6=no in /etc/default/ufw (IPv6 traffic is unfiltered)" "firewall.ufw_ipv6_disabled" "/etc/default/ufw" "Set IPV6=yes in /etc/default/ufw and reload ufw" "manual" "true"
+                fi
+                if grep -qiE '^22(/tcp)?[[:space:]]+ALLOW[[:space:]]+Anywhere' <<< "$UFW_OUT"; then
+                    FW_PUBLIC_SSH="true"
+                fi
+                if [[ -f /usr/local/bin/cdn-whitelist.sh || -f /opt/cdn-whitelist.sh ]]; then
+                    if grep -qiE '^(80|443)(/tcp)?[[:space:]]+ALLOW[[:space:]]+Anywhere' <<< "$UFW_OUT"; then
+                        fail "CDN bypass in ufw: port 80/443 allowed from Anywhere alongside CDN whitelist script"
+                    fi
+                fi
+            else
+                warn "ufw service is running but ufw status is inactive"
+            fi
+        fi
+    elif [[ "$FW_FWD_ACTIVE" == "true" ]]; then
+        pass "firewalld is active"
+        DEF_ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || echo unknown)"
+        info "firewalld default zone: $DEF_ZONE"
+    elif [[ "$FW_IPT_ACTIVE" == "true" ]]; then
+        info "iptables firewall active (backend: ${FW_IPT_BACKEND})"
+        if [[ "$IS_ROOT" != "true" ]]; then
+            info "Skipping iptables rule inspection (run as root to inspect iptables)"
+            record_skipped "iptables_rules" "requires root privileges"
+            record_partial "firewall" "requires_root" "iptables active but rules inspection requires root"
+        else
+            IPT_RULES="$(iptables -S 2>/dev/null || true)"
+            IP6T_RULES=""
+            if command -v ip6tables >/dev/null 2>&1; then
+                IP6T_RULES="$(ip6tables -S 2>/dev/null || true)"
+            fi
+            if grep -qE '^-P INPUT (DROP|REJECT)$' <<< "$IPT_RULES"; then
+                FW_DEFAULT_DROP="true"
+                pass "iptables INPUT policy is DROP/REJECT"
+            else
+                warn "iptables INPUT policy is not DROP/REJECT"
+            fi
+            if [[ -n "$IP6T_RULES" ]] && grep -q 'inet6 ' <<< "$IP6_ADDRS"; then
+                if grep -qE '^-P INPUT (DROP|REJECT)$' <<< "$IP6T_RULES"; then
+                    pass "ip6tables INPUT policy is DROP/REJECT"
+                else
+                    warn "Global IPv6 present but ip6tables INPUT policy is not DROP/REJECT"
+                fi
+            fi
+            while IFS= read -r ipt_line; do
+                [[ -z "$ipt_line" ]] && continue
+                grep -qE '^-A INPUT .* -j ACCEPT$' <<< "$ipt_line" || continue
+                if grep -qE '(--dport[[:space:]]+22\b|--dports[[:space:]]+[^[:space:]]*\b22\b)' <<< "$ipt_line"; then
+                    if grep -qE -- '-i[[:space:]]+tailscale0\b' <<< "$ipt_line"; then
+                        FW_TS_SSH="true"
+                    elif ! grep -qE -- '-i[[:space:]]+(lo|wg[0-9]*)\b' <<< "$ipt_line"; then
+                        FW_PUBLIC_SSH="true"
+                    fi
+                fi
+            done <<< "$IPT_RULES"$'\n'"$IP6T_RULES"
+        fi
+    elif [[ "${#FW_OTHER_ACTIVE[@]}" -gt 0 ]]; then
+        info "Host firewall manager active: ${FW_PRIMARY} (ruleset inspection not implemented)"
+    else
+        warn "No active host firewall detected (nftables/ufw/firewalld/iptables); verify cloud security group rules"
+    fi
+
+    if [[ "$FW_PRIMARY" != "none" ]]; then
+        if [[ -n "$PREFER_FIREWALL" ]]; then
+            if [[ "$FW_PRIMARY" == "$PREFER_FIREWALL" ]]; then
+                pass "Active host firewall matches preferred manager (${PREFER_FIREWALL})" "firewall.preference.matched" "firewall"
+            else
+                warn "Active host firewall (${FW_PRIMARY}) does not match preferred manager (${PREFER_FIREWALL})" "firewall.preference.mismatch" "firewall" "Migrate host firewall to ${PREFER_FIREWALL} or update --prefer-firewall" "manual" "true"
+            fi
+        else
+            case "$FW_PRIMARY" in
+                nftables)
+                    pass "Using nftables as host firewall (recommended native netfilter backend)" "firewall.manager.preferred" "firewall"
+                    ;;
+                iptables)
+                    if [[ "$FW_IPT_BACKEND" == "legacy" ]]; then
+                        warn "Using legacy iptables (iptables-legacy); migrate to native nftables for atomic rulesets, sets, and unified IPv4/IPv6 filtering (or pass --prefer-firewall iptables)" "firewall.manager.legacy_iptables" "firewall" "Migrate to native nftables" "manual" "true"
+                    else
+                        info "Using iptables (nf_tables backend); native nftables is preferred for atomic updates and unified IPv4/IPv6 rules (pass --prefer-firewall iptables to suppress)" "firewall.manager.non_nftables" "firewall"
+                    fi
+                    ;;
+                ufw|firewalld)
+                    info "Using ${FW_PRIMARY}; native nftables is preferred for direct atomic rulesets without wrapper overhead (pass --prefer-firewall ${FW_PRIMARY} to match preference)" "firewall.manager.non_nftables" "firewall"
+                    ;;
+                *)
+                    info "Using ${FW_PRIMARY}; native nftables is preferred for simpler, lower-overhead host firewalling" "firewall.manager.non_nftables" "firewall"
+                    ;;
+            esac
+        fi
+    fi
+
+    SSH_TAILSCALE_ONLY="false"
+    if [[ "$HAS_TAILSCALE" == "true" && "$FW_DEFAULT_DROP" == "true" && "$FW_PUBLIC_SSH" == "false" ]]; then
+        SSH_TAILSCALE_ONLY="true"
+    fi
+}

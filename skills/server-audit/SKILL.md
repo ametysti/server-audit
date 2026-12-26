@@ -7,7 +7,7 @@ description: Read-only Linux security, database, and post-quantum audit using au
 
 ## Rules
 1. Run `audit.sh` read-only first (offline by default).
-2. Prioritize post-quantum (PQ) cryptography and automated/AI-speed intrusion vectors: exposed DB/admin/AI/vector ports, container escapes (runtime socket mounts, sensitive host RW mounts, dangerous capabilities, host PID/IPC namespaces), `.git`/`.env`/DB-dump web-root leaks, loose SSH/credential/TLS key perms, `/etc/ld.so.preload`, `NOPASSWD: ALL`, unpatched OS and lockfile packages, disabled MAC, TLS cert expiry, logging/auditd/FIM/time/backup gaps, and missing PQ on capable OpenSSL/OpenSSH/Go stacks.
+2. Prioritize post-quantum (PQ) cryptography and automated/AI-speed intrusion vectors: exposed DB/admin/AI/vector/legacy-plaintext ports, insecure NFS exports, container escapes (runtime socket mounts, sensitive host RW mounts, dangerous capabilities, host PID/IPC/network namespaces), unhealthy/restart-looping services, `.git`/`.svn`/`.hg`/`.env`/DB-dump/`phpinfo.php`/backup/private-key web-root leaks, `.env` debug/dev flags, WordPress/PHP web SAPI mistakes, Nginx `alias` traversal/`autoindex`/`stub_status`/dotfiles, Apache `Indexes`/status, HAProxy unauthenticated stats, dual-stack IPv6 firewall gaps, loose `.ssh`/`authorized_keys`/SSH/credential/TLS key perms, missing temp sticky bit, legacy shadow hash algorithms, `chmod 777` web/app roots, cron remote pipes and `/tmp` scripts, `/etc/ld.so.preload`, `NOPASSWD: ALL`, unpatched OS and lockfile packages, disk/inode exhaustion, missing swap/OOM kills, oversized logs/missing logrotate, disabled MAC, TLS cert expiry, logging/auditd/FIM/time/backup gaps, and missing PQ on capable OpenSSL/OpenSSH/Go stacks.
 3. Trust live probes (`ssh -Q kex`, `openssl list -kem-algorithms`, `caddy build-info`, `traefik version`) over OS tables. Never suggest `X25519MLKEM768` on OpenSSL < 3.5.
 4. Report `[FAIL]`, then `[WARN]`, then passed checks. Separate `--fix` items from manual changes.
 5. Wait for user approval before changing a live server. For manual edits, show diff, validation command, and rollback first.
@@ -34,16 +34,17 @@ description: Read-only Linux security, database, and post-quantum audit using au
 ./audit.sh --exceptions exceptions.json --state-file state.json  # apply approved exceptions with expiry checks
 ./audit.sh --only-db                                             # DB sockets + data stores only
 ./audit.sh --skip-db                                             # skip DB audits
+./audit.sh --prefer-firewall <nftables|iptables|ufw|firewalld>   # preferred host firewall manager
 ./audit.sh --check-upstream                                      # + official version check
 ./audit.sh --check-cves                                          # + OSV CVE scan with service context
 ./audit.sh --check-cves --check-kev-epss --cve-max-packages 0    # + KEV/EPSS enrichment, no package cap
 ./audit.sh --probe-origin <origin-ip>                            # test direct HTTP/HTTPS bypass (from outside CDN)
 sudo ./audit.sh --fix                                            # safe fixes only (needs approval)
-ssh root@<host> 'tr -d "\r" | bash -s' < audit.sh                # remote, leaves no files
-ssh root@<host> 'tr -d "\r" | bash -s -- --format json' < audit.sh
+tar cz -C skills/server-audit/scripts . | ssh root@<host> 'd=$(mktemp -d); trap "rm -rf \"$d\"" EXIT; tar xz -C "$d" && bash "$d/audit.sh"'                # remote multi-file, cleans up on exit
+tar cz -C skills/server-audit/scripts . | ssh root@<host> 'd=$(mktemp -d); trap "rm -rf \"$d\"" EXIT; tar xz -C "$d" && bash "$d/audit.sh" --format json'
 ```
 Exit codes: `0` clean, `1` FAIL findings, `2` usage/runtime error, `3` warnings only, `4` partial audit (no FAIL, incomplete coverage).
-Without a local checkout, fetch and inspect `https://raw.githubusercontent.com/ametysti/server-audit/main/audit.sh` before running.
+Prefer the bundled `scripts/audit.sh` inside the installed skill directory (or `./audit.sh` in a repo checkout). Only if neither local copy exists, download and verify the standalone `audit.sh` and `SHA256SUMS` from GitHub Releases before running.
 
 ## Service discovery follow-up
 Use `inventory.services` (and the text/Markdown inventory summary) for every discovered service, including unfamiliar and `unknown` ones. Never treat a port number, container name, or image name alone as proof of identity; always verify against the recorded `identity_evidence` (digest, OCI labels, unit file, package ownership, executable path, hash, listeners, proxy routes). Never silently ignore `unknown` services.
@@ -87,9 +88,9 @@ Never guess directives, defaults, or side effects.
    - Check effective config (`sshd -T`, `nginx -T`, `nft list ruleset`) and live PQ handshake (`openssl s_client`, `ssh -vv`) to confirm no override, wildcard bind, or loose permission remains.
 
 ## `--fix` scope
-**Applies (when missing or overly permissive):** `/etc/sysctl.d/99-hardening.conf` (matches full live sysctl baseline including `tcp_syncookies`, protected links/FIFOs/regular, `unprivileged_bpf_disabled`, `randomize_va_space`, `accept_source_route`) + `sysctl --system`; `/etc/ssh/sshd_config.d/99-hardening.conf` (detected PQ KEX, preserves `rsa-sha2-512/256` or ECDSA in `PubkeyAcceptedAlgorithms` when existing `authorized_keys` contain them to avoid lockout, rolls back on `sshd -t` failure, reloads SSH); `TS_SSH_DISABLE_FORWARDING=1` in `/etc/default/tailscaled` + restart; `/etc/systemd/system/haproxy.service.d/hardening.conf` + `daemon-reload` (no HAProxy restart); `chmod o-rwx` on world-readable `.env`/`.env.*` files; `chmod 0600` on overly permissive SSH private keys and user cloud/DB/CLI credential files.
+**Applies (when missing or overly permissive):** `/etc/sysctl.d/99-hardening.conf` (matches full live sysctl baseline including `tcp_syncookies`, protected links/FIFOs/regular, `unprivileged_bpf_disabled`, `randomize_va_space`, `accept_source_route`) + `sysctl --system`; `/etc/ssh/sshd_config.d/99-hardening.conf` (detected PQ KEX, preserves `rsa-sha2-512/256` or ECDSA in `PubkeyAcceptedAlgorithms` when existing `authorized_keys` contain them to avoid lockout, rolls back on `sshd -t` failure, reloads SSH); `TS_SSH_DISABLE_FORWARDING=1` in `/etc/default/tailscaled` + restart; `/etc/systemd/system/haproxy.service.d/hardening.conf` + `daemon-reload` (no HAProxy restart); `chmod o-rwx` on world-readable `.env`/`.env.*` files; `chmod 0700` on loose `.ssh` directories; `chmod go-w` on writable `authorized_keys`; `chmod 0600` on overly permissive SSH private keys and user cloud/DB/CLI credential files.
 
-**Refuses (manual only):** firewalls (`nftables`/`ufw`/`firewalld`), proxy configs (`haproxy.cfg`, Nginx, Caddy, Traefik, Apache), database configs, TLS private key permissions, HAProxy branch upgrades, Varnish to Vinyl Cache 9 migration.
+**Refuses (manual only):** firewalls (`nftables`/`ufw`/`firewalld`), proxy configs (`haproxy.cfg`, Nginx, Caddy, Traefik, Apache), database configs, PHP/app configs, TLS private key permissions, HAProxy branch upgrades, Varnish to Vinyl Cache 9 migration.
 
 ## Database checks (read-only, PQ-aware, never echo secrets)
 On OpenSSL 3.5+ hosts, data stores using TLS 1.3 inherit `X25519MLKEM768` unless overridden or capped at TLS 1.2.
@@ -133,6 +134,8 @@ ssh -vv -o BatchMode=yes root@<host> true 2>&1 | grep "kex: algorithm:"
 - **Custom paths and containers:** `audit.sh` builds a structured inventory from systemd system/user units, Docker plus root/rootless Podman containers (running and stopped, never reading `Config.Env`), deployment definitions, TCP/UDP listeners, reverse-proxy routes, package ownership, custom binary hashes, lockfiles/SBOMs, and cron/timers.
 - **Backup, log, FIM, and incident readiness interpretation:** When recovery evidence (backup snapshot age, restore-test result, audit logs, file-integrity baselines, or incident runbooks) is not discovered or not verified, treat it as explicitly `unknown` rather than healthy.
 - **SSH exposure:** Never block port 22 without working VPN (Tailscale/WireGuard) or console access. Public SSH should use key-only auth + `fail2ban`/`crowdsec`.
+- **Tailscale post-quantum (`1.106+`):** Native X25519 + ML-KEM-768 hybrid handshake (`hybrid-pq` / `wg-v1-ts-pqh-v1`) is automatic when both peers run 1.106+ and falls back to classical WireGuard for older peers. Verify with `tailscale status --verbose` (never log peer names or tailnet IPs).
+- **Firewall conflicts & preference:** Never run multiple firewall managers (`nftables`, `ufw`, `firewalld`, `iptables-persistent`/`netfilter-persistent`, `shorewall`, `ferm`, `csf`, `firehol`, `arno-iptables-firewall`, `awall`) or mix `iptables-legacy` rules with `nftables`. Native `nftables` is preferred over `iptables`/`ufw`/`firewalld`; override guidance with `--prefer-firewall`.
 - **Docker + `ufw`:** Published container ports bypass `ufw` by default; bind to `127.0.0.1` or filter in `DOCKER-USER`.
 - **Caching proxies (Vinyl Cache 9):** Skip in front of dynamic auth/password apps (no benefit, adds attack surface).
 - **IPv6-only hosts:** `--check-upstream` timeout on IPv4-only endpoints is `[WARN]`, not a host issue.
