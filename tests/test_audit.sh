@@ -594,7 +594,7 @@ with tempfile.TemporaryDirectory() as td:
         "schema_version": "1.0",
         "updated_at": "2026-01-01T00:00:00Z",
         "findings": {},
-        "services": [],
+        "services": [{"id": "container:podman:app:demo", "version": "1.0.0", "image_digest": "sha256:abc123", "category": "application_service"}],
         "custom_binary_hashes": {},
         "listeners": [],
         "host_snapshot": {
@@ -612,7 +612,7 @@ with tempfile.TemporaryDirectory() as td:
     with open(st_path, "w", encoding="utf-8") as sf:
         json.dump(prev_state, sf)
     inv_now = {
-        "services": [],
+        "services": [{"id": "container:podman:app:demo", "version": "1.0.0", "container": {"image_digest": "sha256:abc123"}, "category": "application_service"}],
         "listeners": [],
         "custom_binaries": [],
         "host_snapshot": {
@@ -645,6 +645,7 @@ with tempfile.TemporaryDirectory() as td:
     assert "SECRETCOOKIETEST999" not in p_st.stdout, "Set-Cookie value leaked!"
     st_doc = json.loads(p_st.stdout)
     assert "coverage" in st_doc and st_doc["coverage"]["provider_boundary"] == "unverified"
+    assert st_doc["changes"]["container_digests_changed"] == [], st_doc["changes"]["container_digests_changed"]
     assert st_doc["changes"]["file_capabilities_added"] == ["/usr/local/bin/tool"]
     assert st_doc["changes"]["sensitive_acls_added"] == ["/etc/sudoers"]
     assert st_doc["changes"]["suid_sgid_added"] == ["/usr/local/bin/suidtool"]

@@ -524,7 +524,7 @@ if prev_state is not None:
         pv = prev_svcs[sid].get("version", "unknown")
         if cv != pv:
             changes["service_versions_changed"].append({"id": sid, "from": pv, "to": cv})
-        cd = cur_svcs[sid].get("image_digest", "unknown")
+        cd = (cur_svcs[sid].get("container") or {}).get("image_digest", cur_svcs[sid].get("image_digest", "unknown")) if isinstance(cur_svcs[sid].get("container"), dict) else cur_svcs[sid].get("image_digest", "unknown")
         pd = prev_svcs[sid].get("image_digest", "unknown")
         if cd != pd:
             changes["container_digests_changed"].append({"id": sid, "from": pd, "to": cd})
