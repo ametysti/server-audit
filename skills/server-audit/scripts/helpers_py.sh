@@ -3,11 +3,6 @@ audit_nginx_config_mistakes() {
     run_py_module nginx_check.py 2>/dev/null || true
 }
 
-scan_env_debug_flags() {
-    [[ "$HAS_PYTHON3" == "true" ]] || return 0
-    run_py_module env_check.py "$@" 2>/dev/null || true
-}
-
 discover_containers_and_services_fallback() {
     set_category "discovery"
     record_skipped "structured_discovery" "python3 (3.7+) not installed"

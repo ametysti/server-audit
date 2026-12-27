@@ -11,7 +11,7 @@ description: Read-only Linux security, database, and post-quantum audit using au
 3. Trust live probes (`ssh -Q kex`, `openssl list -kem-algorithms`, `caddy build-info`, `traefik version`) over OS tables. Never suggest `X25519MLKEM768` on OpenSSL < 3.5.
 4. Report `[FAIL]`, then `[WARN]`, then passed checks. Separate `--fix` items from manual changes.
 5. Wait for user approval before changing a live server. For manual edits, show diff, validation command, and rollback first.
-6. `--check-upstream` only hits `haproxy.org`, `vinyl-cache.org`, and GitHub `prometheus/node_exporter`. `--check-cves` only hits `https://api.osv.dev` (IPv6-native, understands distro backports). `--check-kev-epss` only hits `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json` and `https://api.first.org/data/v1/epss`. No unofficial mirrors or third-party scripts.
+6. `--check-upstream` only hits `haproxy.org`, `vinyl-cache.org`, and the GitHub Releases API for `prometheus/node_exporter` and `dani-garcia/vaultwarden` (falling back to their official `releases.atom` XML feeds on HTTP 403/429 rate limits). `--check-cves` only hits `https://api.osv.dev` (IPv6-native, understands distro backports). `--check-kev-epss` only hits `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json` and `https://api.first.org/data/v1/epss`. No unofficial mirrors or third-party scripts.
 7. Keep hostnames, private domains, Tailscale IDs/IPs, and real keys out of public repos.
 
 ## Slash command usage

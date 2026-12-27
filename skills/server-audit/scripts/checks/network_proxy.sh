@@ -399,12 +399,12 @@ EOF
         for cert in "${TLS_CERT_FILES[@]}"; do
             [[ "$TLS_CERT_COUNT" -ge 40 ]] && break
             TLS_CERT_COUNT=$((TLS_CERT_COUNT + 1))
-            if ! openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then
-                fail "TLS certificate is expired: $cert"
-            elif ! openssl x509 -in "$cert" -noout -checkend 1209600 >/dev/null 2>&1; then
-                warn "TLS certificate expires within 14 days: $cert"
-            else
+            if openssl x509 -in "$cert" -noout -checkend 1209600 >/dev/null 2>&1; then
                 pass "TLS certificate valid (>14d remaining): $cert"
+            elif ! openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then
+                fail "TLS certificate is expired: $cert"
+            else
+                warn "TLS certificate expires within 14 days: $cert"
             fi
             CERT_TXT="$(openssl x509 -in "$cert" -noout -text 2>/dev/null || true)"
             if grep -qiE 'sha1WithRSAEncryption' <<< "$CERT_TXT"; then

@@ -132,6 +132,11 @@ EOF
             check_sshd_val "permittunnel" "no" "PermitTunnel no"
             check_sshd_val "x11forwarding" "no" "X11Forwarding no"
             check_sshd_val "maxauthtries" "[1-4]" "MaxAuthTries <= 4"
+            check_sshd_val "permituserenvironment" "no" "PermitUserEnvironment no" "fail"
+            check_sshd_val "hostbasedauthentication" "no" "HostbasedAuthentication no" "fail"
+            if grep -qiE '^hostkey .*/ssh_host_dsa_key' <<< "$SSHD_T"; then
+                fail "sshd enables deprecated DSA host key (ssh_host_dsa_key)" "ssh.weak_dsa_host_key" "sshd" "Remove DSA HostKey from sshd config and regenerate Ed25519 host key" "manual" "true"
+            fi
 
             if [[ "$SSH_TAILSCALE_ONLY" == "false" ]] && command -v journalctl >/dev/null 2>&1; then
                 RECENT_PW="$(journalctl -u ssh -u sshd --since "7 days ago" --no-pager 2>/dev/null | grep -E 'Accepted password|Accepted keyboard-interactive' | tail -n 1 || true)"

@@ -24,7 +24,8 @@ Maintenance and contribution rules for `server-audit`.
 - `--check-upstream` uses HTTPS with explicit `--max-time` bounds and only queries:
   - `https://www.haproxy.org/`
   - `https://vinyl-cache.org/releases/index.html`
-  - `https://api.github.com/repos/prometheus/node_exporter/releases/latest`
+  - `https://api.github.com/repos/prometheus/node_exporter/releases/latest` (official Atom fallback on HTTP 403/429: `https://github.com/prometheus/node_exporter/releases.atom`)
+  - `https://api.github.com/repos/dani-garcia/vaultwarden/releases/latest` (official Atom fallback on HTTP 403/429: `https://github.com/dani-garcia/vaultwarden/releases.atom`)
 - Do not add unofficial mirrors, external scripts, telemetry, or third-party dependencies.
 
 ## Safety rules

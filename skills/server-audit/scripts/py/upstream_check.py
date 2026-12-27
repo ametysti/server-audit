@@ -6,6 +6,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 
 BOUNDARY_INV = "@@SA_UPSTREAM_INV@@"
 BOUNDARY_CVE = "@@SA_UPSTREAM_CVE@@"
@@ -34,15 +35,104 @@ def parse_sections(raw):
     return inv, cve
 
 
-def fetch_text(url, timeout=15):
-    req = urllib.request.Request(url, headers={"User-Agent": "server-audit"})
+def fetch_text(url, timeout=15, headers=None):
+    hdrs = {"User-Agent": "server-audit"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8", errors="replace")
+
+
+def parse_github_atom_latest(xml_text):
+    root = ET.fromstring(xml_text)
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    for entry in root.findall("a:entry", ns):
+        tag = ""
+        link = entry.find("a:link", ns)
+        if link is not None:
+            href = link.attrib.get("href", "")
+            if "/releases/tag/" in href:
+                tag = href.rsplit("/releases/tag/", 1)[-1].split("?", 1)[0].split("#", 1)[0].strip()
+        title = (entry.findtext("a:title", "", ns) or "").strip()
+        if not tag and title:
+            tag = title.split("/", 1)[0].strip()
+        tag = tag.lstrip("v")
+        if not tag:
+            continue
+        if re.search(r"-(?:rc|alpha|beta|pre|dev|snapshot)\b", tag, re.I):
+            continue
+        content = entry.findtext("a:content", "", ns) or ""
+        return tag, f"{title} {content}"
+    return "", ""
+
+
+def check_github_release(service_name, installed_ver, repo, add_finding, add_partial, entries):
+    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    atom_url = f"https://github.com/{repo}/releases.atom"
+    tag = ""
+    body = ""
+    try:
+        try:
+            raw = fetch_text(api_url, headers={"Accept": "application/vnd.github+json"})
+            data = json.loads(raw)
+            tag = str(data.get("tag_name") or "").strip().lstrip("v")
+            body = str(data.get("body") or "")
+        except urllib.error.HTTPError as he:
+            if he.code in (403, 429):
+                xml_raw = fetch_text(atom_url, headers={"Accept": "application/atom+xml, application/xml"})
+                tag, body = parse_github_atom_latest(xml_raw)
+            else:
+                raise
+        installed = str(installed_ver or "").strip().lstrip("v")
+        is_sec = bool(re.search(r"\b(CVE-\d{4}-\d+|security|vulnerabilit)\b", body, re.I))
+        if tag:
+            inst_t = ver_tuple(installed)
+            tag_t = ver_tuple(tag)
+            if installed == tag or (inst_t and tag_t and inst_t >= tag_t):
+                add_finding("PASS", f"upstream.{service_name}_current", service_name, f"{service_name} {installed_ver} is up to date", approval_required=False)
+                entries.append({"service": service_name, "installed": installed_ver, "latest": tag, "release_type": "current", "status": "verified"})
+            else:
+                rtype = "security" if is_sec else "routine"
+                add_finding("WARN" if is_sec else "INFO", f"upstream.{service_name}_outdated", service_name,
+                            f"{service_name} {installed_ver} behind latest {tag} (classified as {rtype} release)",
+                            evidence=f"release_type={rtype}", approval_required=True)
+                entries.append({"service": service_name, "installed": installed_ver, "latest": tag, "release_type": rtype, "status": "verified"})
+        else:
+            add_partial("upstream", "parse_failed", f"{service_name} latest release tag missing")
+    except Exception as e:
+        add_finding("WARN", f"upstream.{service_name}_fetch_failed", service_name, f"Failed to fetch latest {service_name} release ({e})")
+        add_partial("upstream", "fetch_failed", api_url)
+        entries.append({"service": service_name, "installed": installed_ver, "latest": "unknown", "release_type": "unknown", "status": "partial"})
 
 
 def ver_tuple(v):
     nums = re.findall(r"\d+", str(v or ""))
     return tuple(int(x) for x in nums[:4])
+
+
+def is_vaultwarden_service(svc):
+    if not isinstance(svc, dict):
+        return False
+    ct = svc.get("container") or {}
+    image = str(ct.get("image") or "").lower()
+    labels = ct.get("oci_labels") or {}
+    source = str(labels.get("org.opencontainers.image.source") or "").lower()
+    url = str(labels.get("org.opencontainers.image.url") or "").lower()
+    return (
+        "vaultwarden/server" in image
+        or "dani-garcia/vaultwarden" in source
+        or "dani-garcia/vaultwarden" in url
+    )
+
+
+def find_vaultwarden_version(inv):
+    for svc in (inv.get("services") or []):
+        if is_vaultwarden_service(svc):
+            ver = str(svc.get("version") or "").strip()
+            if ver and ver != "unknown":
+                return ver
+    return ""
 
 
 def check_local_security_updates(add_finding):
@@ -84,6 +174,7 @@ def main():
     haproxy_ver = os.environ.get("SA_HAPROXY_VER", "").strip()
     vinyl_ver = os.environ.get("SA_VINYL_VER", "").strip()
     node_exp_ver = os.environ.get("SA_NODE_EXP_VER", "").strip()
+    vaultwarden_ver = os.environ.get("SA_VAULTWARDEN_VER", "").strip() or find_vaultwarden_version(inv)
 
     findings = []
     partial_coverage = []
@@ -158,29 +249,13 @@ def main():
 
     # 3. Prometheus node_exporter -> https://api.github.com/repos/prometheus/node_exporter/releases/latest
     if node_exp_ver:
-        try:
-            data = json.loads(fetch_text("https://api.github.com/repos/prometheus/node_exporter/releases/latest"))
-            tag = str(data.get("tag_name") or "").lstrip("v")
-            body = str(data.get("body") or "")
-            is_sec = bool(re.search(r"\b(CVE-\d{4}-\d+|security|vulnerabilit)\b", body, re.I))
-            if tag:
-                if node_exp_ver == tag:
-                    add_finding("PASS", "upstream.node_exporter_current", "node_exporter", f"node_exporter {node_exp_ver} is up to date", approval_required=False)
-                    entries.append({"service": "node_exporter", "installed": node_exp_ver, "latest": tag, "release_type": "current", "status": "verified"})
-                else:
-                    rtype = "security" if is_sec else "routine"
-                    add_finding("WARN" if is_sec else "INFO", "upstream.node_exporter_outdated", "node_exporter",
-                                f"node_exporter {node_exp_ver} behind latest {tag} (classified as {rtype} release)",
-                                evidence=f"release_type={rtype}", approval_required=True)
-                    entries.append({"service": "node_exporter", "installed": node_exp_ver, "latest": tag, "release_type": rtype, "status": "verified"})
-            else:
-                add_partial("upstream", "parse_failed", "node_exporter latest release tag missing")
-        except Exception as e:
-            add_finding("WARN", "upstream.node_exporter_fetch_failed", "node_exporter", f"Failed to fetch latest node_exporter release ({e})")
-            add_partial("upstream", "fetch_failed", "https://api.github.com/repos/prometheus/node_exporter/releases/latest")
-            entries.append({"service": "node_exporter", "installed": node_exp_ver, "latest": "unknown", "release_type": "unknown", "status": "partial"})
+        check_github_release("node_exporter", node_exp_ver, "prometheus/node_exporter", add_finding, add_partial, entries)
 
-    # 4. Generic inventory-driven advisory/update classification (offline pkg cache + OSV findings)
+    # 4. Vaultwarden -> https://api.github.com/repos/dani-garcia/vaultwarden/releases/latest
+    if vaultwarden_ver:
+        check_github_release("vaultwarden", vaultwarden_ver, "dani-garcia/vaultwarden", add_finding, add_partial, entries)
+
+    # 5. Generic inventory-driven advisory/update classification (offline pkg cache + OSV findings)
     sec_updates = check_local_security_updates(add_finding)
     cve_findings = cve_data.get("findings") or []
     cve_pkgs = set()
@@ -207,6 +282,8 @@ def main():
                 entries.append({"service": sid, "installed": ver, "latest": "distro_managed", "release_type": "current_or_unknown", "status": "verified"})
         elif src in ("container", "custom_build", "unknown"):
             if sid in ("systemd:system:node_exporter.service",) and node_exp_ver:
+                continue
+            if is_vaultwarden_service(svc) and vaultwarden_ver:
                 continue
             unknown_svcs.append(sid)
             entries.append({"service": sid, "installed": ver, "latest": "unknown", "release_type": "unknown", "status": "partial"})

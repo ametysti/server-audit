@@ -1,4 +1,5 @@
 import datetime
+import errno
 import glob
 import grp
 import hashlib
@@ -133,11 +134,29 @@ def classify_bind(bind_addr):
     except ValueError:
         return "unknown"
 
-def infer_category(name, image="", exe="", labels=None, unit_desc=""):
-    text = " ".join([name or "", image or "", exe or "", unit_desc or ""]).lower()
-    if labels:
-        text += " " + " ".join(str(v) for v in labels.values()).lower()
-    rules = [
+CATEGORY_RULES = []
+for _cat, _words in [
+    ("identity_secret_service", ("keycloak", "authentik", "authelia", "ldap", "slapd", "freeipa", "vault", "bitwarden", "password", "passbolt", "oauth", "oidc", "sso", "step-ca", "identity", "secret")),
+    ("database_datastore", ("postgres", "mysql", "mariadb", "redis", "valkey", "dragonfly", "mongo", "clickhouse", "elasticsearch", "opensearch", "memcached", "sqlite", "etcd", "rabbitmq", "nats", "kafka", "influx", "timescale", "cockroach", "cassandra")),
+    ("reverse_proxy_web_cache", ("haproxy", "nginx", "caddy", "traefik", "apache", "httpd", "envoy", "vinyl", "varnish", "squid", "lighttpd", "angie", "openresty")),
+    ("vpn_private_overlay", ("tailscale", "wireguard", "wg-quick", "headscale", "openvpn", "nebula", "zerotier", "netbird")),
+    ("remote_access", ("sshd", "openssh", "xrdp", "vnc", "guacamole", "mosh", "dropbear", "cockpit")),
+    ("container_runtime", ("dockerd", "containerd", "podman", "cri-o", "crio", "runc", "kubelet")),
+    ("monitoring_logging", ("prometheus", "node_exporter", "grafana", "loki", "promtail", "alloy", "telegraf", "collectd", "zabbix", "fluent", "rsyslog", "syslog", "journald", "auditd", "vector", "datadog", "netdata", "otel", "exporter", "uptime", "alertmanager")),
+    ("backup_agent", ("restic", "borg", "rclone", "kopia", "duplicity", "bacula", "barman", "wal-g", "velero", "backup")),
+    ("ai_ml_service", ("ollama", "vllm", "litellm", "open-webui", "openwebui", "comfyui", "jupyter", "qdrant", "milvus", "chromadb", "weaviate", "llama-server", "llamacpp", "text-generation", "mcp")),
+]:
+    _alts = []
+    for _w in _words:
+        if len(_w) <= 4:
+            _alts.append(rf"(?:^|[^a-z0-9]){re.escape(_w)}(?:[^a-z0-9]|$)")
+        else:
+            _alts.append(rf"(?:^|[^a-z0-9]){re.escape(_w)}")
+    CATEGORY_RULES.append((_cat, re.compile(r"(?:" + "|".join(_alts) + r")")))
+
+# Map keyword match lookup lazily only when a category matches.
+CATEGORY_KEYWORDS = {
+    cat: words for cat, words in [
         ("identity_secret_service", ("keycloak", "authentik", "authelia", "ldap", "slapd", "freeipa", "vault", "bitwarden", "password", "passbolt", "oauth", "oidc", "sso", "step-ca", "identity", "secret")),
         ("database_datastore", ("postgres", "mysql", "mariadb", "redis", "valkey", "dragonfly", "mongo", "clickhouse", "elasticsearch", "opensearch", "memcached", "sqlite", "etcd", "rabbitmq", "nats", "kafka", "influx", "timescale", "cockroach", "cassandra")),
         ("reverse_proxy_web_cache", ("haproxy", "nginx", "caddy", "traefik", "apache", "httpd", "envoy", "vinyl", "varnish", "squid", "lighttpd", "angie", "openresty")),
@@ -148,14 +167,20 @@ def infer_category(name, image="", exe="", labels=None, unit_desc=""):
         ("backup_agent", ("restic", "borg", "rclone", "kopia", "duplicity", "bacula", "barman", "wal-g", "velero", "backup")),
         ("ai_ml_service", ("ollama", "vllm", "litellm", "open-webui", "openwebui", "comfyui", "jupyter", "qdrant", "milvus", "chromadb", "weaviate", "llama-server", "llamacpp", "text-generation", "mcp")),
     ]
-    for cat, words in rules:
-        for w in words:
-            if len(w) <= 4:
-                pat = rf"(?:^|[^a-z0-9]){re.escape(w)}(?:[^a-z0-9]|$)"
-            else:
-                pat = rf"(?:^|[^a-z0-9]){re.escape(w)}"
-            if re.search(pat, text):
-                return cat, f"keyword_match:{w}"
+}
+
+
+def infer_category(name, image="", exe="", labels=None, unit_desc=""):
+    text = " ".join([name or "", image or "", exe or "", unit_desc or ""]).lower()
+    if labels:
+        text += " " + " ".join(str(v) for v in labels.values()).lower()
+    for cat, pat in CATEGORY_RULES:
+        m = pat.search(text)
+        if m:
+            for w in CATEGORY_KEYWORDS[cat]:
+                if w in m.group(0):
+                    return cat, f"keyword_match:{w}"
+            return cat, f"keyword_match:{m.group(0).strip()}"
     return "unknown", ""
 
 def slugify(s):
@@ -316,19 +341,25 @@ def collect_systemd_units(scope="system", run_prefix=None, env=None, cwd=None):
         if active_st in ("active", "activating", "reloading", "deactivating", "failed"):
             candidate_names.append(uid_name)
     # Also include enabled custom/quadlet unit files
-    rc2, uf_out, _ = run_cmd(base + ["list-unit-files", "--type=service", "--state=enabled", "--no-pager", "--no-legend", "--plain"], timeout=10, env=env, cwd=cwd)
-    if rc2 == 0:
-        for line in uf_out.splitlines():
-            parts = line.split()
-            if parts and "@" not in parts[0] and parts[0].endswith(".service"):
-                if parts[0] not in candidate_names:
-                    candidate_names.append(parts[0])
+    skip_uf = False
+    if scope.startswith("user:") and not candidate_names:
+        uhome = (env or os.environ).get("HOME", "")
+        if uhome and not os.path.isdir(os.path.join(uhome, ".config", "containers", "systemd")) and not os.path.isdir(os.path.join(uhome, ".config", "systemd", "user")):
+            skip_uf = True
+    if not skip_uf:
+        rc2, uf_out, _ = run_cmd(base + ["list-unit-files", "--type=service", "--state=enabled", "--no-pager", "--no-legend", "--plain"], timeout=10, env=env, cwd=cwd)
+        if rc2 == 0:
+            for line in uf_out.splitlines():
+                parts = line.split()
+                if parts and "@" not in parts[0] and parts[0].endswith(".service"):
+                    if parts[0] not in candidate_names:
+                        candidate_names.append(parts[0])
     candidate_names = sorted(set(candidate_names))[:180]
     if not candidate_names:
         return []
     units = []
-    for i in range(0, len(candidate_names), 50):
-        chunk = candidate_names[i:i + 50]
+    for i in range(0, len(candidate_names), 200):
+        chunk = candidate_names[i:i + 200]
         rc3, show_out, _ = run_cmd(base + ["show", f"--property={SYSTEMD_PROPS}"] + chunk, timeout=15, env=env, cwd=cwd)
         if rc3 != 0 or not show_out.strip():
             continue
@@ -617,8 +648,9 @@ if shutil.which("docker"):
         containers.extend(collect_containers("docker", "root"))
         container_images.extend(collect_container_images("docker", "root"))
 if shutil.which("podman"):
-    containers.extend(collect_containers("podman", "root"))
-    container_images.extend(collect_container_images("podman", "root"))
+    if os.path.isdir("/var/lib/containers/storage"):
+        containers.extend(collect_containers("podman", "root"))
+        container_images.extend(collect_container_images("podman", "root"))
     if IS_ROOT and shutil.which("runuser"):
         for udir in sorted(glob.glob("/run/user/*")):
             bn = os.path.basename(udir)
@@ -628,12 +660,18 @@ if shutil.which("podman"):
             uenv = dict(os.environ)
             uenv["XDG_RUNTIME_DIR"] = udir
             uenv["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={udir}/bus"
+            uhome = ""
             try:
-                uenv["HOME"] = pwd.getpwnam(uname).pw_dir
+                uhome = pwd.getpwnam(uname).pw_dir
+                uenv["HOME"] = uhome
             except KeyError:
                 pass
-            containers.extend(collect_containers("podman", uname, ["runuser", "-u", uname, "--"], uenv, cwd="/"))
-            container_images.extend(collect_container_images("podman", uname, ["runuser", "-u", uname, "--"], uenv, cwd="/"))
+            if uhome and not os.path.isdir(os.path.join(uhome, ".local", "share", "containers", "storage")):
+                continue
+            found_ct = collect_containers("podman", uname, ["runuser", "-u", uname, "--"], uenv, cwd="/")
+            containers.extend(found_ct)
+            if found_ct or (uhome and os.path.isdir(os.path.join(uhome, ".local", "share", "containers", "storage"))):
+                container_images.extend(collect_container_images("podman", uname, ["runuser", "-u", uname, "--"], uenv, cwd="/"))
     elif not IS_ROOT:
         other_users = [os.path.basename(p) for p in glob.glob("/run/user/*") if os.path.basename(p).isdigit() and int(os.path.basename(p)) != os.getuid() and int(os.path.basename(p)) > 0]
         if other_users:
@@ -994,7 +1032,8 @@ def binary_info(path):
         info_obj["mtime"] = datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     except OSError:
         return info_obj
-    info_obj["sha256"] = sha256_file(path)
+    if path in custom_bin_paths or pkg is None:
+        info_obj["sha256"] = sha256_file(path)
     if path in custom_bin_paths:
         info_obj["build_metadata"] = go_build_meta(path)
     bn = os.path.basename(path)
@@ -1548,6 +1587,36 @@ for u in systemd_units:
                     risk="Remote compromise grants unrestricted host root access",
                     recommendation="Run as a dedicated non-root User= or DynamicUser=yes and enable NoNewPrivileges=yes and ProtectSystem=strict",
                     fixability="manual", approval_required=True)
+    if (
+        u["scope"] == "system"
+        and u["active_state"] in ("active", "activating", "reloading")
+        and u["user"] == "root"
+        and u["dynamic_user"].lower() != "yes"
+    ):
+        bad_root_paths = []
+        check_paths = []
+        if u["exec_path"] not in ("", "unknown"):
+            check_paths.append(u["exec_path"])
+        if u["fragment_path"] not in ("", "unknown"):
+            check_paths.append(u["fragment_path"])
+        check_paths.extend(p for p in (u["drop_in_paths"] or []) if p and p != "unknown")
+        for cp in sorted(set(check_paths)):
+            try:
+                cst = os.stat(cp)
+                if not stat.S_ISREG(cst.st_mode):
+                    continue
+                cmode = stat.S_IMODE(cst.st_mode)
+                if (cmode & 0o002) or cst.st_uid != 0:
+                    bad_root_paths.append(f"{cp}(mode={oct(cmode)},uid={cst.st_uid})")
+            except OSError:
+                continue
+        if bad_root_paths:
+            add_finding("FAIL", f"systemd.root_service_writable_path.{slugify(u['id'])}", "systemd", sid,
+                        f"Active root systemd service {u['id']} uses world-writable or non-root-owned file(s): {', '.join(bad_root_paths[:6])}",
+                        evidence=",".join(bad_root_paths[:6]),
+                        risk="Local non-root users can modify service unit or executable to gain host root",
+                        recommendation="Restore root ownership (chown root:root) and remove world-write permissions (chmod o-w)",
+                        fixability="manual", approval_required=True)
     for ef_path in u.get("environment_files") or []:
         try:
             ef_st = os.stat(ef_path)
@@ -1710,7 +1779,14 @@ SENSITIVE_DIR_PERM_TARGETS = [
     "/etc/ssh", "/etc/sudoers.d", "/etc/systemd/system", "/etc/cron.d",
     "/etc/ssl/private", "/etc/letsencrypt/archive", "/root", "/root/.ssh",
     "/etc/audit", "/var/log/audit", "/var/lib/aide",
+    "/usr/local/bin", "/usr/local/sbin",
 ]
+ROOT_OWNED_SENSITIVE_DIRS = {
+    "/etc/ssh", "/etc/sudoers.d", "/etc/systemd/system", "/etc/cron.d",
+    "/etc/ssl/private", "/root", "/root/.ssh", "/etc/audit",
+    "/usr/local/bin", "/usr/local/sbin",
+}
+PRIVATE_SENSITIVE_DIRS = {"/root/.ssh", "/etc/ssl/private", "/etc/letsencrypt/archive"}
 
 dedup_search_dirs = []
 seen_real_dirs = set()
@@ -1726,34 +1802,42 @@ cap_coverage = "unverified"
 if shutil.which("getcap"):
     cap_ok = False
     dangerous_cap_hits = []
-    for sd in dedup_search_dirs:
-        rc_c, out_c, _ = run_cmd(["getcap", "-r", sd], timeout=12)
+    if dedup_search_dirs:
+        rc_c, out_c, _ = run_cmd(["getcap", "-r"] + dedup_search_dirs, timeout=15)
         if rc_c in (0, 1):
             cap_ok = True
-            for raw in out_c.splitlines():
-                line = raw.strip()
-                if not line:
-                    continue
-                if " = " in line:
-                    fpath, capval = line.split(" = ", 1)
-                elif " " in line:
-                    fpath, capval = line.split(None, 1)
-                else:
-                    continue
-                fpath = fpath.strip()
-                capval = capval.strip()
-                file_capabilities[fpath] = capval
-                low_cap = capval.lower()
-                is_custom = fpath not in pkg_owner_map and (fpath.startswith(("/usr/local/", "/opt/")) or "+ep" in low_cap)
-                if is_custom and any(dc in low_cap for dc in DANGEROUS_FILE_CAPS):
-                    dangerous_cap_hits.append(f"{fpath}({capval})")
+            cap_lines = out_c.splitlines()
+        else:
+            cap_lines = []
+            for sd in dedup_search_dirs:
+                rc_s, out_s, _ = run_cmd(["getcap", "-r", sd], timeout=12)
+                if rc_s in (0, 1):
+                    cap_ok = True
+                    cap_lines.extend(out_s.splitlines())
+        for raw in cap_lines:
+            line = raw.strip()
+            if not line:
+                continue
+            if " = " in line:
+                fpath, capval = line.split(" = ", 1)
+            elif " " in line:
+                fpath, capval = line.split(None, 1)
+            else:
+                continue
+            fpath = fpath.strip()
+            capval = capval.strip()
+            file_capabilities[fpath] = capval
+            low_cap = capval.lower()
+            is_custom = fpath not in pkg_owner_map and (fpath.startswith(("/usr/local/", "/opt/")) or "+ep" in low_cap)
+            if is_custom and any(dc in low_cap for dc in DANGEROUS_FILE_CAPS):
+                dangerous_cap_hits.append(f"{fpath}({capval})")
     if cap_ok:
         cap_coverage = "verified"
     else:
         cap_coverage = "partial"
         add_partial("capabilities", "command_failed", "getcap returned errors on searched directories")
     if dangerous_cap_hits:
-        add_finding("WARN", "accounts.file_cap_dangerous", "file_capabilities",
+        add_finding("WARN", "accounts.file_cap_dangerous", "file_capabilities", "file_capabilities",
                     f"Custom or unpackaged binary has elevated Linux file capabilities: {', '.join(sorted(set(dangerous_cap_hits))[:8])}",
                     evidence=",".join(sorted(set(dangerous_cap_hits))[:8]),
                     risk="Elevated file capabilities can allow privilege escalation",
@@ -1768,21 +1852,50 @@ acl_coverage = "unverified"
 if shutil.which("getfacl"):
     acl_checked = 0
     acl_unreadable = 0
-    extra_acl_hits = []
+    acl_need_getfacl = []
+    use_listxattr = hasattr(os, "listxattr")
     for target in SENSITIVE_ACL_TARGETS:
         if not os.path.exists(target):
             continue
         if not os.access(target, os.R_OK):
             acl_unreadable += 1
             continue
-        rc_a, out_a, _ = run_cmd(["getfacl", "-p", "-c", "--skip-base", target], timeout=5)
+        if use_listxattr:
+            try:
+                xattrs = os.listxattr(target)
+                acl_checked += 1
+                if "system.posix_acl_access" in xattrs or "system.posix_acl_default" in xattrs:
+                    acl_need_getfacl.append(target)
+            except OSError as exc:
+                if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                    use_listxattr = False
+                    acl_need_getfacl.append(target)
+                else:
+                    acl_unreadable += 1
+        else:
+            acl_need_getfacl.append(target)
+    extra_acl_hits = []
+    if acl_need_getfacl:
+        rc_a, out_a, _ = run_cmd(["getfacl", "-p", "-c", "--skip-base"] + acl_need_getfacl, timeout=10)
         if rc_a == 0:
-            acl_checked += 1
-            cleaned = [ln.strip() for ln in out_a.splitlines() if ln.strip() and not ln.startswith("#")]
-            if cleaned:
-                sensitive_acls[target] = sorted(set(cleaned))
-                if target in ("/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d", "/etc/ssh", "/etc/ssh/sshd_config", "/root/.ssh", "/etc/ssl/private"):
-                    extra_acl_hits.append(target)
+            if not use_listxattr:
+                acl_checked += len(acl_need_getfacl)
+            cur_target = None
+            cur_entries = []
+            for raw_ln in out_a.splitlines() + [""]:
+                ln = raw_ln.strip()
+                if not ln:
+                    if cur_target and cur_entries:
+                        sensitive_acls[cur_target] = sorted(set(cur_entries))
+                        if cur_target in ("/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d", "/etc/ssh", "/etc/ssh/sshd_config", "/root/.ssh", "/etc/ssl/private"):
+                            extra_acl_hits.append(cur_target)
+                    cur_target = None
+                    cur_entries = []
+                elif ln.startswith("# file:"):
+                    cur_target = ln.split(":", 1)[1].strip()
+                    cur_entries = []
+                elif not ln.startswith("#"):
+                    cur_entries.append(ln)
     if acl_checked > 0 and acl_unreadable == 0:
         acl_coverage = "verified"
     elif acl_checked > 0:
@@ -1792,7 +1905,7 @@ if shutil.which("getfacl"):
         acl_coverage = "partial"
         add_partial("acls", "requires_root", "No sensitive ACL targets readable in current context")
     if extra_acl_hits:
-        add_finding("WARN", "accounts.sensitive_acl_present", "sensitive_acls",
+        add_finding("WARN", "accounts.sensitive_acl_present", "sensitive_acls", "sensitive_acls",
                     f"Extended POSIX ACL entries present on sensitive path(s): {', '.join(sorted(set(extra_acl_hits)))}",
                     risk="Extended ACLs can bypass standard Unix permission checks",
                     recommendation="Review ACL grants with getfacl and remove unnecessary entries",
@@ -1838,7 +1951,31 @@ for dp in SENSITIVE_DIR_PERM_TARGETS:
         continue
     try:
         st = os.stat(dp)
-        sensitive_dir_perms[dp] = f"{oct(stat.S_IMODE(st.st_mode))}:{uid_to_name(st.st_uid)}:{gid_to_name(st.st_gid)}"
+        mode = stat.S_IMODE(st.st_mode)
+        owner = uid_to_name(st.st_uid)
+        group = gid_to_name(st.st_gid)
+        sensitive_dir_perms[dp] = f"{oct(mode)}:{owner}:{group}"
+        if mode & 0o002:
+            add_finding("FAIL", f"accounts.sensitive_dir_world_writable.{slugify(dp)}", "accounts", dp,
+                        f"Sensitive directory is world-writable ({oct(mode)}): {dp}",
+                        evidence=f"mode={oct(mode)},owner={owner}:{group}",
+                        risk="Local non-root users can tamper with, replace, or plant files in a critical system directory",
+                        recommendation=f"Run chmod o-w {dp} (typically chmod 0755 {dp})",
+                        fixability="manual", approval_required=True)
+        if dp in ROOT_OWNED_SENSITIVE_DIRS and st.st_uid != 0:
+            add_finding("FAIL", f"accounts.sensitive_dir_bad_owner.{slugify(dp)}", "accounts", dp,
+                        f"Sensitive directory is not owned by root (owner={owner}:{group}): {dp}",
+                        evidence=f"mode={oct(mode)},owner={owner}:{group}",
+                        risk="Non-root owner can alter critical system configuration or binaries",
+                        recommendation=f"Restore ownership with chown root:root {dp}",
+                        fixability="manual", approval_required=True)
+        if dp in PRIVATE_SENSITIVE_DIRS and (mode & 0o007) != 0:
+            add_finding("FAIL", f"accounts.sensitive_dir_world_accessible.{slugify(dp)}", "accounts", dp,
+                        f"Private directory is accessible to other users ({oct(mode)}): {dp}",
+                        evidence=f"mode={oct(mode)},owner={owner}:{group}",
+                        risk="Local users may inspect private key or SSH configuration metadata",
+                        recommendation=f"Restrict permissions on {dp} (e.g. chmod 0700 {dp})",
+                        fixability="manual", approval_required=True)
     except OSError:
         continue
 

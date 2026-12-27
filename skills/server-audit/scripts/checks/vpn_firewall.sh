@@ -33,9 +33,8 @@ run_vpn_firewall_checks() {
         TS_CLASSICAL_PEERS=0
         if [[ "$TS_ACTIVE" == "true" ]]; then
             TS_STATUS_JSON="$(tailscale status --json 2>/dev/null || true)"
-            TS_STATUS_VERBOSE="$(tailscale status --verbose 2>/dev/null || true)"
             if [[ "$HAS_PYTHON3" == "true" && -n "$TS_STATUS_JSON" ]]; then
-                TS_PARSE_OUT="$(printf '%s\n@@SA_TS_VERBOSE@@\n%s\n' "$TS_STATUS_JSON" "$TS_STATUS_VERBOSE" | run_py_module tailscale_parse.py 2>/dev/null || true)"
+                TS_PARSE_OUT="$(printf '%s\n' "$TS_STATUS_JSON" | run_py_module tailscale_parse.py 2>/dev/null || true)"
                 if [[ -n "$TS_PARSE_OUT" ]]; then
                     IFS=$'\t' read -r _ts_jver _ts_jstate _ts_jact _ts_jpq _ts_jcl <<< "$TS_PARSE_OUT"
                     [[ -n "${_ts_jver:-}" ]] && TS_CHECK_VER="$_ts_jver"
@@ -46,17 +45,31 @@ run_vpn_firewall_checks() {
                     TS_STATUS_OK="true"
                 fi
             fi
-            if [[ "$TS_STATUS_OK" != "true" && -n "$TS_STATUS_VERBOSE" ]]; then
-                while IFS= read -r _ts_vline; do
-                    [[ "$_ts_vline" == *"active;"* ]] || continue
-                    TS_ACTIVE_PEERS=$((TS_ACTIVE_PEERS + 1))
-                    if [[ "${_ts_vline,,}" == *"hybrid-pq"* ]]; then
-                        TS_PQ_PEERS=$((TS_PQ_PEERS + 1))
-                    else
-                        TS_CLASSICAL_PEERS=$((TS_CLASSICAL_PEERS + 1))
+            if [[ "$TS_STATUS_OK" != "true" ]] || [[ "$TS_ACTIVE_PEERS" -gt 0 && "$TS_PQ_PEERS" -eq 0 ]]; then
+                TS_STATUS_VERBOSE="$(tailscale status --verbose 2>/dev/null || true)"
+                if [[ "$HAS_PYTHON3" == "true" && -n "$TS_STATUS_JSON" && -n "$TS_STATUS_VERBOSE" ]]; then
+                    TS_PARSE_OUT="$(printf '%s\n@@SA_TS_VERBOSE@@\n%s\n' "$TS_STATUS_JSON" "$TS_STATUS_VERBOSE" | run_py_module tailscale_parse.py 2>/dev/null || true)"
+                    if [[ -n "$TS_PARSE_OUT" ]]; then
+                        IFS=$'\t' read -r _ts_jver _ts_jstate _ts_jact _ts_jpq _ts_jcl <<< "$TS_PARSE_OUT"
+                        [[ -n "${_ts_jver:-}" ]] && TS_CHECK_VER="$_ts_jver"
+                        TS_BACKEND_STATE="${_ts_jstate:-}"
+                        TS_ACTIVE_PEERS="${_ts_jact:-0}"
+                        TS_PQ_PEERS="${_ts_jpq:-0}"
+                        TS_CLASSICAL_PEERS="${_ts_jcl:-0}"
+                        TS_STATUS_OK="true"
                     fi
-                done <<< "$TS_STATUS_VERBOSE"
-                TS_STATUS_OK="true"
+                elif [[ "$TS_STATUS_OK" != "true" && -n "$TS_STATUS_VERBOSE" ]]; then
+                    while IFS= read -r _ts_vline; do
+                        [[ "$_ts_vline" == *"active;"* ]] || continue
+                        TS_ACTIVE_PEERS=$((TS_ACTIVE_PEERS + 1))
+                        if [[ "${_ts_vline,,}" == *"hybrid-pq"* ]]; then
+                            TS_PQ_PEERS=$((TS_PQ_PEERS + 1))
+                        else
+                            TS_CLASSICAL_PEERS=$((TS_CLASSICAL_PEERS + 1))
+                        fi
+                    done <<< "$TS_STATUS_VERBOSE"
+                    TS_STATUS_OK="true"
+                fi
             fi
         fi
 
@@ -220,7 +233,7 @@ run_vpn_firewall_checks() {
         if command -v "$_fw_mgr" >/dev/null 2>&1 || [[ "$_fw_mgr" == "csf" && -f /etc/csf/csf.conf ]]; then
             _fw_inst="true"
         fi
-        if [[ "$_fw_mgr" != "awall" ]]; then
+        if [[ "$_fw_inst" == "true" && "$_fw_mgr" != "awall" ]]; then
             if svc_is_enabled "$_fw_mgr" || ([[ "$_fw_mgr" == "shorewall" ]] && svc_is_enabled shorewall6); then
                 _fw_en="true"
             fi
@@ -322,15 +335,29 @@ run_vpn_firewall_checks() {
             record_partial "firewall" "requires_root" "nftables active but ruleset inspection requires root"
         else
             NFT_RULESET="$(nft list ruleset 2>/dev/null || true)"
-            NFT_SETS_RAW="$(nft list sets 2>/dev/null || true)"
-            NFT_CDN_LIST="$(awk '/^table / {fam=$2; tbl=$3} /^[[:space:]]+set / {sname=$2; if (tolower(sname) ~ /(cf|cloudflare|bunny|fastly|cloudfront|cdn|akamai)/) print fam, tbl, sname}' <<< "$NFT_SETS_RAW" || true)"
+            NFT_CDN_LIST="$(awk '
+                BEGIN { d=0; in_set=0; has_el=0; sname="" }
+                {
+                    line=$0
+                    if (d==0 && line ~ /^table[ \t]+/) { tbl_fam=$2; tbl_name=$3 }
+                    else if (d==1 && line ~ /^[ \t]+set[ \t]+/) { in_set=1; has_el=0; sname=$2 }
+                    if (in_set && line ~ /elements[ \t]*=[ \t]*\{/) { has_el=1 }
+                    tmp=line; o=gsub(/\{/, "", tmp); c=gsub(/\}/, "", tmp); d += o - c
+                    if (in_set && d<=1) {
+                        if (tolower(sname) ~ /(cf|cloudflare|bunny|fastly|cloudfront|cdn|akamai)/) {
+                            print tbl_fam, tbl_name, sname, has_el
+                        }
+                        in_set=0; has_el=0; sname=""
+                    }
+                    if (d<0) d=0
+                }
+            ' <<< "$NFT_RULESET" || true)"
             if [[ -n "$NFT_CDN_LIST" ]]; then
-                local_fam="" local_tbl="" local_sname=""
-                while read -r local_fam local_tbl local_sname; do
+                local_fam="" local_tbl="" local_sname="" local_has_el=""
+                while read -r local_fam local_tbl local_sname local_has_el; do
                     [[ -z "$local_sname" ]] && continue
                     HAS_CDN_SETS="true"
-                    NFT_SET_BODY="$(nft list set "$local_fam" "$local_tbl" "$local_sname" 2>/dev/null || true)"
-                    if grep -q 'elements = {' <<< "$NFT_SET_BODY"; then
+                    if [[ "$local_has_el" == "1" ]]; then
                         pass "nftables CDN set ${local_sname} is populated"
                     else
                         warn "nftables CDN set ${local_sname} is empty"
@@ -338,7 +365,24 @@ run_vpn_firewall_checks() {
                 done <<< "$NFT_CDN_LIST"
             fi
 
-            NFT_IN="$(nft list chain inet firewall input 2>/dev/null || true)"
+            extract_nft_inet_fw_chain() {
+                local target_chain="$1"
+                awk -v ch="$target_chain" '
+                    BEGIN { d=0; in_fw=0; in_ch=0 }
+                    {
+                        line=$0
+                        if (d==0 && line ~ /^table[ \t]+inet[ \t]+firewall([ \t]|$)/) { in_fw=1 }
+                        else if (d==0 && line ~ /^table[ \t]+/) { in_fw=0 }
+                        if (in_fw && d==1 && line ~ ("^[ \t]+chain[ \t]+" ch "([ \t{]|$)")) { in_ch=1 }
+                        if (in_ch) { print line }
+                        tmp=line; o=gsub(/\{/, "", tmp); c=gsub(/\}/, "", tmp); d += o - c
+                        if (in_ch && d<=1) { in_ch=0 }
+                        if (d<0) d=0
+                    }
+                ' <<< "$NFT_RULESET"
+            }
+
+            NFT_IN="$(extract_nft_inet_fw_chain input)"
             NFT_WEB_SCOPE="$NFT_IN"
             if [[ -n "$NFT_IN" ]]; then
                 if grep -q 'policy drop;' <<< "$NFT_IN"; then
@@ -366,7 +410,7 @@ run_vpn_firewall_checks() {
                         warn "Global IPv6 present but nftables input chain lacks nd-neighbor-solicit"
                     fi
                 fi
-                NFT_FWD="$(nft list chain inet firewall forward 2>/dev/null || true)"
+                NFT_FWD="$(extract_nft_inet_fw_chain forward)"
                 if [[ -n "$NFT_FWD" ]]; then
                     if grep -q 'policy drop;' <<< "$NFT_FWD"; then
                         pass "nftables inet firewall forward policy is drop"

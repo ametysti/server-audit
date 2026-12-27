@@ -109,7 +109,11 @@ run_containers_logging_checks() {
     # Automatic security updates and optional timers
     if [[ "$OS_ID" == "debian" || "$OS_ID" == "ubuntu" ]] || command -v apt >/dev/null 2>&1; then
         if [[ -f /etc/apt/apt.conf.d/20auto-upgrades ]] && dpkg -s unattended-upgrades >/dev/null 2>&1; then
-            pass "unattended-upgrades installed and configured"
+            if grep -qiE '^[[:space:]]*APT::Periodic::Unattended-Upgrade[[:space:]]+"[1-9][0-9]*"' /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/5*unattended-upgrades* 2>/dev/null; then
+                pass "unattended-upgrades installed and enabled"
+            else
+                warn "unattended-upgrades installed, but APT::Periodic::Unattended-Upgrade is disabled or missing in 20auto-upgrades" "updates.unattended_upgrades_disabled" "/etc/apt/apt.conf.d/20auto-upgrades" "Enable APT::Periodic::Unattended-Upgrade \"1\"; in /etc/apt/apt.conf.d/20auto-upgrades" "manual" "true"
+            fi
         else
             warn "unattended-upgrades missing or 20auto-upgrades not configured"
         fi

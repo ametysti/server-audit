@@ -37,6 +37,28 @@ SECRET_KEY_RE = re.compile(
     r"(secret|token|passw|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key|client[_-]?secret|webhook[_-]?secret|session[_-]?secret)",
     re.I,
 )
+DEBUG_BOOL_TRUE = {"true", "1", "yes", "on"}
+DEBUG_FLAG_RULES = {
+    "APP_DEBUG": DEBUG_BOOL_TRUE,
+    "DEBUG": DEBUG_BOOL_TRUE,
+    "FLASK_DEBUG": DEBUG_BOOL_TRUE,
+    "NODE_ENV": {"development", "dev"},
+    "APP_ENV": {"local", "dev", "development"},
+    "RAILS_ENV": {"development"},
+}
+
+
+def clean_env_flag_val(raw):
+    raw = raw.strip()
+    if not raw:
+        return ""
+    if raw[0] in ("\"", "'"):
+        q = raw[0]
+        end = raw.find(q, 1)
+        return raw[1:end].strip() if end != -1 else raw[1:].strip()
+    if "#" in raw:
+        raw = raw.split("#", 1)[0]
+    return raw.strip()
 CRED_REL_PATHS = (
     ".aws/credentials",
     ".kube/config",
@@ -487,7 +509,7 @@ def check_env_and_cred_metadata(root, add_finding):
             else:
                 dirs[:] = [d for d in sorted(dirs) if d not in (".git", "node_modules", "vendor", "venv", ".venv")]
             for fn in sorted(files):
-                if (fn == ".env" or fn.startswith(".env.")) and not fn.endswith((".example", ".sample", ".template", ".dist")):
+                if (fn == ".env" or fn.startswith(".env.")) and not fn.endswith((".example", ".sample", ".template", ".dist", ".test", ".testing")):
                     env_files.append(os.path.join(cur, fn))
                     if len(env_files) >= 60:
                         break
@@ -498,6 +520,8 @@ def check_env_and_cred_metadata(root, add_finding):
         if not os.access(ef, os.R_OK):
             continue
         disp = "/" + os.path.relpath(ef, root).replace(os.sep, "/") if root != "/" else ef
+        debug_hits = []
+        debug_seen = set()
         for raw in read_text(ef, 65536).splitlines():
             line = raw.strip()
             if not line or line.startswith("#"):
@@ -506,10 +530,18 @@ def check_env_and_cred_metadata(root, add_finding):
                 line = line[7:].strip()
             if "=" not in line:
                 continue
-            k, v = line.split("=", 1)
+            k, raw_v = line.split("=", 1)
             k = k.strip()
-            v = v.strip().strip("\"'").strip()
-            if not k or not v or not SECRET_KEY_RE.search(k):
+            if not k:
+                continue
+            if k in DEBUG_FLAG_RULES and k not in debug_seen:
+                nval = clean_env_flag_val(raw_v).lower()
+                if nval in DEBUG_FLAG_RULES[k]:
+                    debug_seen.add(k)
+                    debug_hits.append(f"{k}={nval}")
+                continue
+            v = raw_v.strip().strip("\"'").strip()
+            if not v or not SECRET_KEY_RE.search(k):
                 continue
             if v.startswith(("$", "<")) or v.lower() in ("null", "none", "true", "false"):
                 continue
@@ -518,6 +550,17 @@ def check_env_and_cred_metadata(root, add_finding):
             elif len(v) >= 6:
                 dg = hashlib.sha256(v.encode("utf-8", "ignore")).digest()
                 secret_digests.setdefault(dg, []).append(f"{disp}:{k}")
+        if debug_hits:
+            add_finding(
+                "WARN",
+                "apps.env_debug_or_dev_mode",
+                disp,
+                f"Debug or development mode flag enabled in {disp} ({','.join(debug_hits)})",
+                recommendation="Disable debug/development flags in production environment files",
+                fixability="manual",
+                approval_required=True,
+                category="apps",
+            )
 
     homes = []
     rh = rpath(root, "/root")
@@ -622,11 +665,11 @@ def main():
     findings = []
     partial_coverage = []
 
-    def add_finding(level, fid, target, message, evidence="", risk="", recommendation="", fixability="manual", approval_required=True):
+    def add_finding(level, fid, target, message, evidence="", risk="", recommendation="", fixability="manual", approval_required=True, category="accounts"):
         findings.append({
             "level": level,
             "id": fid,
-            "category": "accounts",
+            "category": category,
             "target": target,
             "message": message,
             "evidence": evidence,

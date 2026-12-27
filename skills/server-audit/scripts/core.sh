@@ -56,8 +56,8 @@ Options:
                                 rules; never upgrades HAProxy across branches;
                                 rolls back sshd changes if sshd -t fails).
   --check-upstream              Query official upstream sites over HTTPS to
-                                compare installed HAProxy, Vinyl Cache, and
-                                node_exporter versions.
+                                compare installed HAProxy, Vinyl Cache,
+                                node_exporter, and Vaultwarden versions.
   --check-cves                  Query OSV (https://api.osv.dev) with exact
                                 installed distro package versions and report
                                 unpatched CVEs with service context.
@@ -320,7 +320,7 @@ fi
 
     has_python3() {
         command -v python3 >/dev/null 2>&1 || return 1
-        python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)' >/dev/null 2>&1
+        python3 -B -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)' >/dev/null 2>&1
     }
 
     HAS_PYTHON3="false"
@@ -349,7 +349,7 @@ fi
 run_py_module() {
     local mod="$1"
     shift
-    python3 "$SCRIPT_DIR/py/${mod}" "$@"
+    python3 -B "$SCRIPT_DIR/py/${mod}" "$@"
 }
 
 run_py_module_timeout() {
@@ -357,10 +357,17 @@ run_py_module_timeout() {
     local mod="$2"
     shift 2
     if command -v timeout >/dev/null 2>&1; then
-        timeout -k 3 "$secs" python3 "$SCRIPT_DIR/py/${mod}" "$@"
+        timeout -k 3 "$secs" python3 -B "$SCRIPT_DIR/py/${mod}" "$@"
     else
-        python3 "$SCRIPT_DIR/py/${mod}" "$@"
+        python3 -B "$SCRIPT_DIR/py/${mod}" "$@"
     fi
+}
+
+perm_has_any() {
+    local path="$1" mask="$2" mode
+    mode="$(stat -c '%a' "$path" 2>/dev/null || true)"
+    [[ "$mode" =~ ^[0-7]+$ ]] || return 1
+    [[ "$((8#${mode} & 8#${mask}))" -ne 0 ]]
 }
 
 sanitize_tsv() {

@@ -54,7 +54,6 @@ MODULES=(
 
 PY_MODULES=(
     "nginx_check.py"
-    "env_check.py"
     "tailscale_parse.py"
     "discovery.py"
     "cve.py"
@@ -111,7 +110,7 @@ run_py_module() {
     local mod="$1"
     shift
     load_embedded_py "$mod"
-    python3 -c "$_EMBEDDED_PY_SRC" "$@"
+    python3 -B -c "$_EMBEDDED_PY_SRC" "$@"
 }
 
 run_py_module_timeout() {
@@ -120,9 +119,9 @@ run_py_module_timeout() {
     shift 2
     load_embedded_py "$mod"
     if command -v timeout >/dev/null 2>&1; then
-        timeout -k 3 "$secs" python3 -c "$_EMBEDDED_PY_SRC" "$@"
+        timeout -k 3 "$secs" python3 -B -c "$_EMBEDDED_PY_SRC" "$@"
     else
-        python3 -c "$_EMBEDDED_PY_SRC" "$@"
+        python3 -B -c "$_EMBEDDED_PY_SRC" "$@"
     fi
 }
 

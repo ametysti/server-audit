@@ -69,8 +69,25 @@ EOF
         warn "/etc/sysctl.d/99-hardening.conf missing"
     fi
 
-    if command -v sysctl >/dev/null 2>&1; then
+    if command -v sysctl >/dev/null 2>&1 || [[ -d /proc/sys ]]; then
         SYSCTL_BAD=0
+        read_sysctl_val() {
+            local key="$1" p="/proc/sys/${1//.//}" val=""
+            if [[ -r "$p" ]]; then
+                IFS= read -r val < "$p" || true
+                printf '%s' "$val"
+                return 0
+            fi
+            if [[ -e "$p" && "$IS_ROOT" != "true" ]]; then
+                printf 'missing'
+                return 0
+            fi
+            if command -v sysctl >/dev/null 2>&1; then
+                sysctl -n "$key" 2>/dev/null || printf 'missing'
+            else
+                printf 'missing'
+            fi
+        }
         for kv in \
             "kernel.kptr_restrict=2" \
             "kernel.dmesg_restrict=1" \
@@ -86,7 +103,7 @@ EOF
             "fs.protected_symlinks=1"; do
             key="${kv%%=*}"
             expected="${kv#*=}"
-            actual="$(sysctl -n "$key" 2>/dev/null || echo missing)"
+            actual="$(read_sysctl_val "$key")"
             if [[ "$actual" == "missing" && "$IS_ROOT" != "true" && -e "/proc/sys/${key//.//}" && ! -r "/proc/sys/${key//.//}" ]]; then
                 record_skipped "sysctl:${key}" "requires root privileges"
                 record_partial "sysctl" "requires_root" "$key is not readable as non-root"
@@ -101,7 +118,7 @@ EOF
             "kernel.unprivileged_bpf_disabled=1"; do
             key="${kv_min%%=*}"
             min_val="${kv_min#*=}"
-            actual="$(sysctl -n "$key" 2>/dev/null || echo missing)"
+            actual="$(read_sysctl_val "$key")"
             if [[ "$actual" == "missing" && "$IS_ROOT" != "true" && -e "/proc/sys/${key//.//}" && ! -r "/proc/sys/${key//.//}" ]]; then
                 record_skipped "sysctl:${key}" "requires root privileges"
                 record_partial "sysctl" "requires_root" "$key is not readable as non-root"

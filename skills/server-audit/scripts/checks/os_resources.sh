@@ -81,7 +81,49 @@ run_os_resources_checks() {
 
     # Disk and RAM headroom
     set_category "resources"
-    DISK_PCT="$(df -P / 2>/dev/null | awk 'NR==2{gsub("%","",$5); print $5}' || true)"
+    DISK_PCT=""
+    DF_ALL_OUT="$(df -PT 2>/dev/null || df -P 2>/dev/null || true)"
+    if [[ -n "$DF_ALL_OUT" ]]; then
+        DF_HAS_TYPE="false"
+        read -r DF_HDR < <(printf '%s\n' "$DF_ALL_OUT") || true
+        [[ "$DF_HDR" == *Type* ]] && DF_HAS_TYPE="true"
+        _df_first="true"
+        while read -r _df_c1 _df_c2 _df_c3 _df_c4 _df_c5 _df_c6 _df_c7; do
+            if [[ "$_df_first" == "true" ]]; then
+                _df_first="false"
+                continue
+            fi
+            [[ -n "$_df_c1" ]] || continue
+            if [[ "$DF_HAS_TYPE" == "true" ]]; then
+                _df_type="$_df_c2"
+                _df_pct="${_df_c6%\%}"
+                _df_mp="$_df_c7"
+                if [[ "$_df_mp" == "/" ]]; then
+                    DISK_PCT="$_df_pct"
+                    continue
+                fi
+                case "$_df_type" in
+                    tmpfs|devtmpfs|squashfs|overlay|proc|sysfs|efivarfs|iso9660|fuse.lxcfs|tracefs|cgroup|cgroup2|autofs|nsfs|debugfs|securityfs|pstore) continue ;;
+                esac
+            else
+                _df_pct="${_df_c5%\%}"
+                _df_mp="$_df_c6"
+                if [[ "$_df_mp" == "/" ]]; then
+                    DISK_PCT="$_df_pct"
+                    continue
+                fi
+            fi
+            case "$_df_mp" in
+                /snap/*|/var/lib/docker/*|/var/lib/containers/*|/run/*|/dev|/dev/*|/sys/*|/proc/*) continue ;;
+            esac
+            [[ "$_df_pct" =~ ^[0-9]+$ ]] || continue
+            if [[ "$_df_pct" -ge 90 ]]; then
+                fail "Filesystem ${_df_mp} at ${_df_pct}% disk usage" "resources.disk_usage_critical" "$_df_mp" "Free disk space or expand ${_df_mp} before services fail" "manual" "true"
+            elif [[ "$_df_pct" -ge 80 ]]; then
+                warn "Filesystem ${_df_mp} at ${_df_pct}% disk usage" "resources.disk_usage_high" "$_df_mp" "Review disk usage on ${_df_mp} and clean up old logs or artifacts" "manual" "true"
+            fi
+        done <<< "$DF_ALL_OUT"
+    fi
     if [[ "$DISK_PCT" =~ ^[0-9]+$ ]]; then
         if [[ "$DISK_PCT" -ge 90 ]]; then
             fail "Root filesystem at ${DISK_PCT}%"
@@ -92,60 +134,30 @@ run_os_resources_checks() {
         fi
     fi
 
-    # Non-root local filesystem disk usage
-    DF_ALL_OUT="$(df -PT 2>/dev/null || df -P 2>/dev/null || true)"
-    if [[ -n "$DF_ALL_OUT" ]]; then
-        DF_HAS_TYPE="false"
-        DF_HDR="$(head -n 1 <<< "$DF_ALL_OUT" || true)"
-        if grep -q 'Type' <<< "$DF_HDR"; then
-            DF_HAS_TYPE="true"
-        fi
-        while read -r _df_line; do
-            [[ -z "$_df_line" ]] && continue
-            if [[ "$DF_HAS_TYPE" == "true" ]]; then
-                _df_type="$(awk '{print $2}' <<< "$_df_line")"
-                _df_pct="$(awk '{gsub("%","",$6); print $6}' <<< "$_df_line")"
-                _df_mp="$(awk '{print $7}' <<< "$_df_line")"
-                case "$_df_type" in
-                    tmpfs|devtmpfs|squashfs|overlay|proc|sysfs|efivarfs|iso9660|fuse.lxcfs|tracefs|cgroup|cgroup2|autofs|nsfs|debugfs|securityfs|pstore) continue ;;
-                esac
-            else
-                _df_pct="$(awk '{gsub("%","",$5); print $5}' <<< "$_df_line")"
-                _df_mp="$(awk '{print $6}' <<< "$_df_line")"
-            fi
-            case "$_df_mp" in
-                /|/snap/*|/var/lib/docker/*|/var/lib/containers/*|/run/*|/dev|/dev/*|/sys/*|/proc/*) continue ;;
-            esac
-            [[ "$_df_pct" =~ ^[0-9]+$ ]] || continue
-            if [[ "$_df_pct" -ge 90 ]]; then
-                fail "Filesystem ${_df_mp} at ${_df_pct}% disk usage" "resources.disk_usage_critical" "$_df_mp" "Free disk space or expand ${_df_mp} before services fail" "manual" "true"
-            elif [[ "$_df_pct" -ge 80 ]]; then
-                warn "Filesystem ${_df_mp} at ${_df_pct}% disk usage" "resources.disk_usage_high" "$_df_mp" "Review disk usage on ${_df_mp} and clean up old logs or artifacts" "manual" "true"
-            fi
-        done < <(sed '1d' <<< "$DF_ALL_OUT")
-    fi
-
     # Inode usage across local filesystems
     DF_INODE_OUT="$(df -PiT 2>/dev/null || df -Pi 2>/dev/null || true)"
     if [[ -n "$DF_INODE_OUT" ]]; then
         DF_INODE_HAS_TYPE="false"
-        DF_INODE_HDR="$(head -n 1 <<< "$DF_INODE_OUT" || true)"
-        if grep -q 'Type' <<< "$DF_INODE_HDR"; then
-            DF_INODE_HAS_TYPE="true"
-        fi
+        read -r DF_INODE_HDR < <(printf '%s\n' "$DF_INODE_OUT") || true
+        [[ "$DF_INODE_HDR" == *Type* ]] && DF_INODE_HAS_TYPE="true"
         INODE_BAD=0
-        while read -r _di_line; do
-            [[ -z "$_di_line" ]] && continue
+        _di_first="true"
+        while read -r _di_c1 _di_c2 _di_c3 _di_c4 _di_c5 _di_c6 _di_c7; do
+            if [[ "$_di_first" == "true" ]]; then
+                _di_first="false"
+                continue
+            fi
+            [[ -n "$_di_c1" ]] || continue
             if [[ "$DF_INODE_HAS_TYPE" == "true" ]]; then
-                _di_type="$(awk '{print $2}' <<< "$_di_line")"
-                _di_pct="$(awk '{gsub("%","",$6); print $6}' <<< "$_di_line")"
-                _di_mp="$(awk '{print $7}' <<< "$_di_line")"
+                _di_type="$_di_c2"
+                _di_pct="${_di_c6%\%}"
+                _di_mp="$_di_c7"
                 case "$_di_type" in
                     tmpfs|devtmpfs|squashfs|overlay|proc|sysfs|efivarfs|iso9660|fuse.*|9p|drvfs|nfs|nfs4|cifs|smb3|tracefs|cgroup|cgroup2|autofs|nsfs|debugfs|securityfs|pstore) continue ;;
                 esac
             else
-                _di_pct="$(awk '{gsub("%","",$5); print $5}' <<< "$_di_line")"
-                _di_mp="$(awk '{print $6}' <<< "$_di_line")"
+                _di_pct="${_di_c5%\%}"
+                _di_mp="$_di_c6"
             fi
             case "$_di_mp" in
                 /snap/*|/var/lib/docker/*|/var/lib/containers/*|/run/*|/dev|/dev/*|/sys/*|/proc/*) continue ;;
@@ -158,13 +170,25 @@ run_os_resources_checks() {
                 warn "Filesystem ${_di_mp} at ${_di_pct}% inode usage" "resources.inode_usage_high" "$_di_mp" "Investigate high small-file count on ${_di_mp}" "manual" "true"
                 INODE_BAD=1
             fi
-        done < <(sed '1d' <<< "$DF_INODE_OUT")
+        done <<< "$DF_INODE_OUT"
         if [[ "$INODE_BAD" -eq 0 ]]; then
             pass "Filesystem inode usage healthy across checked mounts" "resources.inode_usage_ok" "filesystems"
         fi
     fi
 
-    RAM_MB="$(awk '/^MemAvailable:/{printf "%d", $2/1024; exit}' /proc/meminfo 2>/dev/null || true)"
+    RAM_MB=""
+    RAM_TOTAL_KB=""
+    SWAP_TOTAL_KB=""
+    if [[ -r /proc/meminfo ]]; then
+        while read -r _mk _mv _mu; do
+            case "$_mk" in
+                MemTotal:) RAM_TOTAL_KB="$_mv" ;;
+                MemAvailable:) RAM_MB="$((_mv / 1024))" ;;
+                SwapTotal:) SWAP_TOTAL_KB="$_mv" ;;
+            esac
+            [[ -n "$RAM_TOTAL_KB" && -n "$RAM_MB" && -n "$SWAP_TOTAL_KB" ]] && break
+        done < /proc/meminfo
+    fi
     if [[ "$RAM_MB" =~ ^[0-9]+$ ]]; then
         if [[ "$RAM_MB" -lt 128 ]]; then
             warn "Low available RAM (${RAM_MB} MB)"
@@ -173,8 +197,6 @@ run_os_resources_checks() {
         fi
     fi
 
-    RAM_TOTAL_KB="$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || true)"
-    SWAP_TOTAL_KB="$(awk '/^SwapTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || true)"
     if [[ "$RAM_TOTAL_KB" =~ ^[0-9]+$ && "$SWAP_TOTAL_KB" =~ ^[0-9]+$ ]]; then
         if [[ "$RAM_TOTAL_KB" -le 4194304 && "$SWAP_TOTAL_KB" -eq 0 ]]; then
             RAM_TOTAL_MB=$((RAM_TOTAL_KB / 1024))
@@ -185,10 +207,12 @@ run_os_resources_checks() {
     # Recent kernel OOM kills
     KLOG_OOM=""
     if command -v journalctl >/dev/null 2>&1; then
-        KLOG_OOM="$(journalctl -k --since "7 days ago" --no-pager 2>/dev/null || true)"
-    fi
-    if [[ -z "$KLOG_OOM" && "$IS_ROOT" == "true" ]] && command -v dmesg >/dev/null 2>&1; then
-        KLOG_OOM="$(dmesg 2>/dev/null || true)"
+        KLOG_OOM="$(journalctl -k --since "7 days ago" --no-pager -g 'Out of memory: Killed process|oom-kill:' 2>/dev/null || true)"
+        if [[ -z "$KLOG_OOM" ]] && [[ "$IS_ROOT" == "true" ]] && ! journalctl -k --since "7 days ago" --no-pager -n 1 >/dev/null 2>&1 && command -v dmesg >/dev/null 2>&1; then
+            KLOG_OOM="$(dmesg 2>/dev/null | grep -E 'Out of memory: Killed process|oom-kill:' || true)"
+        fi
+    elif [[ "$IS_ROOT" == "true" ]] && command -v dmesg >/dev/null 2>&1; then
+        KLOG_OOM="$(dmesg 2>/dev/null | grep -E 'Out of memory: Killed process|oom-kill:' || true)"
     fi
     if [[ -n "$KLOG_OOM" ]]; then
         OOM_CNT="$(grep -cE 'Out of memory: Killed process|oom-kill:' <<< "$KLOG_OOM" || true)"

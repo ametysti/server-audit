@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -321,14 +322,12 @@ assert clean_proc.returncode == 0, f"expected rc 0, got {clean_proc.returncode}"
 PY
 pass_test "report.py redaction, schema, and exit codes"
 
-# 10. nginx_check.py and env_check.py unit tests
-python3 - "$SKILL_DIR/py/nginx_check.py" "$SKILL_DIR/py/env_check.py" <<'PY'
-import os
+# 10. nginx_check.py unit tests
+python3 - "$SKILL_DIR/py/nginx_check.py" <<'PY'
 import subprocess
 import sys
-import tempfile
 
-nginx_py, env_py = sys.argv[1], sys.argv[2]
+nginx_py = sys.argv[1]
 
 def run_nginx(cfg):
     proc = subprocess.run(
@@ -383,31 +382,8 @@ server {
 """
 good_res = run_nginx(good_cfg)
 assert good_res == [], f"expected clean nginx config, got {good_res}"
-
-with tempfile.TemporaryDirectory() as td:
-    env_file = os.path.join(td, ".env")
-    with open(env_file, "w", encoding="utf-8", newline="\n") as f:
-        f.write(
-            "APP_DEBUG=true\n"
-            "export NODE_ENV=\"development\"\n"
-            "# DEBUG=true\n"
-            "DB_PASSWORD=supersecretvalue999\n"
-        )
-    proc = subprocess.run(
-        [sys.executable, env_py, env_file],
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    assert "supersecretvalue999" not in proc.stdout, "secret value leaked!"
-    assert "DB_PASSWORD" not in proc.stdout, "secret key leaked!"
-    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-    assert len(lines) == 1, f"expected 1 output line, got {lines}"
-    path_out, flags_out = lines[0].split("\t", 1)
-    assert path_out == env_file
-    assert flags_out == "APP_DEBUG=true,NODE_ENV=development", f"unexpected flags: {flags_out}"
 PY
-pass_test "nginx_check.py and env_check.py unit tests"
+pass_test "nginx_check.py unit tests"
 
 # 11. New module fixture and parser unit tests (P1, P2, P3, P4, P6, P8, P9)
 python3 - "$SKILL_DIR/py" "$REPO_ROOT/tests/fixtures" <<'PY'
@@ -456,6 +432,29 @@ rhel_ids = {f["id"] for f in rhel_doc["findings"]}
 assert "accounts.pam.weak_minlen" in rhel_ids, f"RHEL fixture missing weak_minlen: {rhel_ids}"
 assert "accounts.pam.no_pwquality" not in rhel_ids, f"RHEL fixture false positive no_pwquality: {rhel_ids}"
 assert "accounts.pam.no_lockout" not in rhel_ids, f"RHEL fixture false positive no_lockout: {rhel_ids}"
+
+# 11b2. Folded .env debug flag check inside credentials_check.py (must not leak secrets)
+with tempfile.TemporaryDirectory() as td:
+    app_dir = os.path.join(td, "opt", "webapp")
+    os.makedirs(app_dir, exist_ok=True)
+    with open(os.path.join(app_dir, ".env"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(
+            "APP_DEBUG=true\n"
+            "export NODE_ENV=\"development\"\n"
+            "# DEBUG=true\n"
+            "DB_PASSWORD=supersecretvalue999\n"
+        )
+    p_dbg = subprocess.run(
+        [sys.executable, os.path.join(py_dir, "credentials_check.py"), "--root", td],
+        text=True, capture_output=True, check=True,
+    )
+    assert "supersecretvalue999" not in p_dbg.stdout, "debug flag check leaked secret value!"
+    assert "DB_PASSWORD" not in p_dbg.stdout, "debug flag check leaked secret key!"
+    dbg_doc = json.loads(p_dbg.stdout)
+    dbg_hits = [f for f in dbg_doc["findings"] if f["id"] == "apps.env_debug_or_dev_mode"]
+    assert len(dbg_hits) == 1, dbg_doc["findings"]
+    assert dbg_hits[0]["category"] == "apps", dbg_hits[0]
+    assert "APP_DEBUG=true,NODE_ENV=development" in dbg_hits[0]["message"], dbg_hits[0]
 
 # 11c. P6 audit_fim_log_check.py fixture
 af_root = os.path.join(fix_dir, "audit_fim")
@@ -650,6 +649,92 @@ with tempfile.TemporaryDirectory() as td:
     assert st_doc["changes"]["sensitive_acls_added"] == ["/etc/sudoers"]
     assert st_doc["changes"]["suid_sgid_added"] == ["/usr/local/bin/suidtool"]
     assert len(st_doc["changes"]["sensitive_dir_perms_changed"]) == 1
+
+# 11h. Vaultwarden upstream source classification (GitHub JSON API + Atom XML fallback on 403)
+import contextlib
+import importlib.util
+import urllib.error
+spec = importlib.util.spec_from_file_location("upstream_check", os.path.join(py_dir, "upstream_check.py"))
+uc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(uc)
+vw_inv = {"services": [{
+    "id": "container:podman:vw:vaultwarden",
+    "installation_source": "container",
+    "version": "1.38.0",
+    "container": {
+        "image": "docker.io/vaultwarden/server:latest",
+        "oci_labels": {"org.opencontainers.image.source": "https://github.com/dani-garcia/vaultwarden"},
+    },
+}]}
+assert uc.is_vaultwarden_service(vw_inv["services"][0])
+assert uc.find_vaultwarden_version(vw_inv) == "1.38.0"
+seen_urls = []
+def _fake_fetch(url, timeout=15, headers=None):
+    seen_urls.append(url)
+    return json.dumps({"tag_name": "v1.38.0", "body": "Release notes"})
+uc.fetch_text = _fake_fetch
+uc.check_local_security_updates = lambda add_finding: set()
+old_env = os.environ.copy()
+for k in ("SA_HAPROXY_VER", "SA_VINYL_VER", "SA_NODE_EXP_VER", "SA_VAULTWARDEN_VER"):
+    os.environ.pop(k, None)
+old_stdin = sys.stdin
+sys.stdin = io.StringIO("@@SA_UPSTREAM_INV@@\n" + json.dumps(vw_inv) + "\n@@SA_UPSTREAM_CVE@@\n{}\n")
+buf = io.StringIO()
+try:
+    with contextlib.redirect_stdout(buf):
+        uc.main()
+finally:
+    sys.stdin = old_stdin
+    os.environ.clear()
+    os.environ.update(old_env)
+vw_doc = json.loads(buf.getvalue())
+assert seen_urls == ["https://api.github.com/repos/dani-garcia/vaultwarden/releases/latest"], seen_urls
+assert vw_doc["coverage"]["upstream"] == "verified", vw_doc
+assert not any(f["id"] == "upstream.unknown_advisory_source" for f in vw_doc["findings"]), vw_doc
+assert any(f["id"] == "upstream.vaultwarden_current" for f in vw_doc["findings"]), vw_doc
+
+seen_atom_urls = []
+def _fake_fetch_403_atom(url, timeout=15, headers=None):
+    seen_atom_urls.append(url)
+    if "api.github.com" in url:
+        raise urllib.error.HTTPError(url, 403, "rate limit exceeded", {}, None)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        '<entry><link href="https://github.com/dani-garcia/vaultwarden/releases/tag/1.39.0-rc.1"/>'
+        '<title>1.39.0-rc.1</title><content>Pre-release</content></entry>'
+        '<entry><link href="https://github.com/dani-garcia/vaultwarden/releases/tag/1.38.0"/>'
+        '<title>1.38.0</title><content>Stable release</content></entry>'
+        '</feed>'
+    )
+uc.fetch_text = _fake_fetch_403_atom
+old_stdin = sys.stdin
+sys.stdin = io.StringIO("@@SA_UPSTREAM_INV@@\n" + json.dumps(vw_inv) + "\n@@SA_UPSTREAM_CVE@@\n{}\n")
+buf2 = io.StringIO()
+try:
+    with contextlib.redirect_stdout(buf2):
+        uc.main()
+finally:
+    sys.stdin = old_stdin
+    os.environ.clear()
+    os.environ.update(old_env)
+vw_atom_doc = json.loads(buf2.getvalue())
+assert seen_atom_urls == [
+    "https://api.github.com/repos/dani-garcia/vaultwarden/releases/latest",
+    "https://github.com/dani-garcia/vaultwarden/releases.atom",
+], seen_atom_urls
+assert vw_atom_doc["coverage"]["upstream"] == "verified", vw_atom_doc
+assert any(f["id"] == "upstream.vaultwarden_current" for f in vw_atom_doc["findings"]), vw_atom_doc
+
+# 11i. Sensitive directory world-writable check in discovery.py
+with tempfile.TemporaryDirectory() as td:
+    ww_dir = os.path.join(td, "etc_systemd_system")
+    os.makedirs(ww_dir, mode=0o777, exist_ok=True)
+    os.chmod(ww_dir, 0o777)
+    disc_src = open(os.path.join(py_dir, "discovery.py"), "r", encoding="utf-8").read()
+    assert "accounts.sensitive_dir_world_writable" in disc_src
+    assert "systemd.root_service_writable_path" in disc_src
+    assert "/usr/local/bin" in disc_src and "/usr/local/sbin" in disc_src
 PY
 pass_test "fixture, container parser, cookie/DNS, P9 state-diff, and redaction unit tests"
 

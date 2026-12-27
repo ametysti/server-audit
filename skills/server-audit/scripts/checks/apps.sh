@@ -6,29 +6,44 @@ run_apps_checks() {
         [[ -d "$_awr" ]] && APP_WEB_ROOTS+=("$_awr")
     done
     if [[ "${#APP_WEB_ROOTS[@]}" -gt 0 ]]; then
-        EXPOSED_VCS="$(find "${APP_WEB_ROOTS[@]}" -xdev -maxdepth 3 \( -name node_modules -o -name vendor -o -name .git \) -prune -o -type d \( -name '.svn' -o -name '.hg' \) -print 2>/dev/null | paste -sd, - || true)"
+        EXPOSED_VCS=""
+        EXPOSED_DEBUG_BAK=""
+        WEB_PRIVKEYS=""
+        WEB_PRIVKEY_COUNT=0
+        WP_CONFIGS=""
+        while IFS= read -r _ap_item; do
+            [[ -n "$_ap_item" ]] || continue
+            _ap_base="${_ap_item##*/}"
+            case "$_ap_base" in
+                .svn|.hg)
+                    [[ -d "$_ap_item" ]] && EXPOSED_VCS+="${_ap_item},"
+                    ;;
+                phpinfo.php|.env.bak|.env.backup|.env.old|.env.save|wp-config.php.bak|wp-config.php.old|wp-config.php.save|wp-config.php~)
+                    [[ -f "$_ap_item" ]] && EXPOSED_DEBUG_BAK+="${_ap_item},"
+                    ;;
+                wp-config.php)
+                    [[ -f "$_ap_item" ]] && WP_CONFIGS+="${_ap_item}"$'\n'
+                    ;;
+                *.pem|*.key|id_rsa|id_ed25519)
+                    if [[ "$_ap_item" == /var/www/* && -f "$_ap_item" && -r "$_ap_item" && "$WEB_PRIVKEY_COUNT" -lt 40 ]]; then
+                        WEB_PRIVKEY_COUNT=$((WEB_PRIVKEY_COUNT + 1))
+                        _pk_hdr="$(head -n 5 "$_ap_item" 2>/dev/null || true)"
+                        if grep -qE '^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----' <<< "$_pk_hdr"; then
+                            WEB_PRIVKEYS+="${_ap_item},"
+                        fi
+                    fi
+                    ;;
+            esac
+        done < <(find "${APP_WEB_ROOTS[@]}" -xdev -maxdepth 3 \( -name node_modules -o -name vendor -o -name .git \) -prune -o \( -type d \( -name '.svn' -o -name '.hg' \) -o -type f \( -name 'phpinfo.php' -o -name '.env.bak' -o -name '.env.backup' -o -name '.env.old' -o -name '.env.save' -o -name 'wp-config.php.bak' -o -name 'wp-config.php.old' -o -name 'wp-config.php.save' -o -name 'wp-config.php~' -o -name 'wp-config.php' -o -name '*.pem' -o -name '*.key' -o -name 'id_rsa' -o -name 'id_ed25519' \) \) -print 2>/dev/null || true)
+
         if [[ -n "$EXPOSED_VCS" ]]; then
-            fail "Exposed VCS metadata directory (.svn/.hg) inside web root: ${EXPOSED_VCS}" "apps.exposed_vcs_dir" "web_roots" "Remove VCS metadata directories from production web roots or block them at the reverse proxy" "manual" "true"
+            fail "Exposed VCS metadata directory (.svn/.hg) inside web root: ${EXPOSED_VCS%,}" "apps.exposed_vcs_dir" "web_roots" "Remove VCS metadata directories from production web roots or block them at the reverse proxy" "manual" "true"
         fi
-
-        EXPOSED_DEBUG_BAK="$(find "${APP_WEB_ROOTS[@]}" -xdev -maxdepth 3 \( -name node_modules -o -name vendor -o -name .git \) -prune -o -type f \( -name 'phpinfo.php' -o -name '.env.bak' -o -name '.env.backup' -o -name '.env.old' -o -name '.env.save' -o -name 'wp-config.php.bak' -o -name 'wp-config.php.old' -o -name 'wp-config.php.save' -o -name 'wp-config.php~' \) -print 2>/dev/null | paste -sd, - || true)"
         if [[ -n "$EXPOSED_DEBUG_BAK" ]]; then
-            fail "Exposed debug or config backup file(s) inside web root: ${EXPOSED_DEBUG_BAK}" "apps.exposed_debug_or_backup_file" "web_roots" "Remove phpinfo.php and backup config/.env files from web roots immediately" "manual" "true"
+            fail "Exposed debug or config backup file(s) inside web root: ${EXPOSED_DEBUG_BAK%,}" "apps.exposed_debug_or_backup_file" "web_roots" "Remove phpinfo.php and backup config/.env files from web roots immediately" "manual" "true"
         fi
-
-        if [[ -d /var/www ]]; then
-            WEB_PRIVKEYS=""
-            while IFS= read -r _pkf; do
-                [[ -f "$_pkf" && -r "$_pkf" ]] || continue
-                _pk_hdr="$(head -n 5 "$_pkf" 2>/dev/null || true)"
-                if grep -qE '^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----' <<< "$_pk_hdr"; then
-                    WEB_PRIVKEYS+="${_pkf}"$'\n'
-                fi
-            done < <(find /var/www -xdev -maxdepth 3 \( -name node_modules -o -name vendor -o -name .git \) -prune -o -type f \( -name '*.pem' -o -name '*.key' -o -name 'id_rsa' -o -name 'id_ed25519' \) -print 2>/dev/null | head -n 40 || true)
-            WEB_PRIVKEYS="$(sed '/^$/d' <<< "$WEB_PRIVKEYS" || true)"
-            if [[ -n "$WEB_PRIVKEYS" ]]; then
-                fail "Private key file(s) found inside /var/www: $(paste -sd, - <<< "$WEB_PRIVKEYS" || true)" "apps.web_root_private_key" "/var/www" "Move private keys outside /var/www and rotate any keys that may have been exposed" "manual" "true"
-            fi
+        if [[ -n "$WEB_PRIVKEYS" ]]; then
+            fail "Private key file(s) found inside /var/www: ${WEB_PRIVKEYS%,}" "apps.web_root_private_key" "/var/www" "Move private keys outside /var/www and rotate any keys that may have been exposed" "manual" "true"
         fi
 
         DOCROOT_DIRS=()
@@ -43,33 +58,17 @@ run_apps_checks() {
         fi
 
         # WordPress wp-config.php checks
-        while IFS= read -r _wpc; do
-            [[ -f "$_wpc" && -r "$_wpc" ]] || continue
-            if [[ -n "$(find "$_wpc" -maxdepth 0 -perm -0004 2>/dev/null || true)" ]]; then
-                fail "World-readable WordPress config file: ${_wpc}" "apps.wordpress.world_readable_wp_config" "$_wpc" "Restrict permissions (e.g. chmod 0640) on wp-config.php" "manual" "true"
-            fi
-            _wpc_body="$(grep -vE '^[[:space:]]*(//|#|\*)' "$_wpc" 2>/dev/null || true)"
-            if grep -qiE "define[[:space:]]*\([[:space:]]*['\"]WP_DEBUG['\"][[:space:]]*,[[:space:]]*true[[:space:]]*\)" <<< "$_wpc_body"; then
-                warn "WordPress WP_DEBUG is enabled in ${_wpc}" "apps.wordpress.debug_enabled" "$_wpc" "Set WP_DEBUG to false in production wp-config.php" "manual" "true"
-            fi
-        done < <(find "${APP_WEB_ROOTS[@]}" -xdev -maxdepth 3 \( -name node_modules -o -name vendor -o -name .git \) -prune -o -type f -name 'wp-config.php' -print 2>/dev/null || true)
-    fi
-
-    # .env debug / development mode checks (only safe flag keys/values ever printed)
-    APP_ENV_ROOTS=()
-    for _aer in /var/www /srv /opt; do
-        [[ -d "$_aer" ]] && APP_ENV_ROOTS+=("$_aer")
-    done
-    if [[ "${#APP_ENV_ROOTS[@]}" -gt 0 && "$HAS_PYTHON3" == "true" ]]; then
-        ENV_CAND_LIST="$(find "${APP_ENV_ROOTS[@]}" -xdev -maxdepth 3 \( -name node_modules -o -name vendor -o -name .git \) -prune -o -type f \( -name '.env' -o -name '.env.*' \) ! -name '.env.example' ! -name '.env.sample' ! -name '.env.template' ! -name '.env.dist' ! -name '.env.test' ! -name '.env.testing' -print 2>/dev/null | head -n 60 || true)"
-        if [[ -n "$ENV_CAND_LIST" ]]; then
-            ENV_DBG_OUT="$(scan_env_debug_flags <<< "$ENV_CAND_LIST" || true)"
-            if [[ -n "$ENV_DBG_OUT" ]]; then
-                while IFS=$'\t' read -r _ef_path _ef_flags; do
-                    [[ -z "$_ef_path" ]] && continue
-                    warn "Debug or development mode flag enabled in ${_ef_path} (${_ef_flags})" "apps.env_debug_or_dev_mode" "$_ef_path" "Disable debug/development flags in production environment files" "manual" "true"
-                done <<< "$ENV_DBG_OUT"
-            fi
+        if [[ -n "$WP_CONFIGS" ]]; then
+            while IFS= read -r _wpc; do
+                [[ -f "$_wpc" && -r "$_wpc" ]] || continue
+                if perm_has_any "$_wpc" "0004"; then
+                    fail "World-readable WordPress config file: ${_wpc}" "apps.wordpress.world_readable_wp_config" "$_wpc" "Restrict permissions (e.g. chmod 0640) on wp-config.php" "manual" "true"
+                fi
+                _wpc_body="$(grep -vE '^[[:space:]]*(//|#|\*)' "$_wpc" 2>/dev/null || true)"
+                if grep -qiE "define[[:space:]]*\([[:space:]]*['\"]WP_DEBUG['\"][[:space:]]*,[[:space:]]*true[[:space:]]*\)" <<< "$_wpc_body"; then
+                    warn "WordPress WP_DEBUG is enabled in ${_wpc}" "apps.wordpress.debug_enabled" "$_wpc" "Set WP_DEBUG to false in production wp-config.php" "manual" "true"
+                fi
+            done <<< "$WP_CONFIGS"
         fi
     fi
 

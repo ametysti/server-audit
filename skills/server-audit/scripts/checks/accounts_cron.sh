@@ -26,13 +26,13 @@ run_accounts_checks() {
         CORE_AUTH_BAD=""
         for caf in /etc/passwd /etc/group; do
             [[ -e "$caf" ]] || continue
-            if [[ -n "$(find "$caf" -maxdepth 0 -perm /0022 2>/dev/null || true)" ]]; then
+            if perm_has_any "$caf" "0022"; then
                 CORE_AUTH_BAD+="${caf}"$'\n'
             fi
         done
         for caf in /etc/shadow /etc/gshadow; do
             [[ -e "$caf" ]] || continue
-            if [[ -n "$(find "$caf" -maxdepth 0 -perm /0006 2>/dev/null || true)" ]]; then
+            if perm_has_any "$caf" "0006"; then
                 CORE_AUTH_BAD+="${caf}"$'\n'
             fi
         done
@@ -55,16 +55,16 @@ run_accounts_checks() {
 
         WW_FILES=""
         SEARCH_PATHS=()
-        for sp in /etc/cron.d /etc/cron.daily /etc/cron.hourly /etc/cron.weekly /etc/cron.monthly /etc/systemd/system /etc/crontab /var/spool/cron/crontabs /var/spool/cron; do
+        for sp in /etc/cron.d /etc/cron.daily /etc/cron.hourly /etc/cron.weekly /etc/cron.monthly /etc/systemd/system /etc/crontab /etc/profile.d /usr/local/bin /usr/local/sbin /var/spool/cron/crontabs /var/spool/cron; do
             [[ -e "$sp" ]] && SEARCH_PATHS+=("$sp")
         done
         if [[ "${#SEARCH_PATHS[@]}" -gt 0 ]]; then
-            WW_FILES="$(find "${SEARCH_PATHS[@]}" -maxdepth 2 -type f -perm -0002 2>/dev/null | paste -sd, - || true)"
+            WW_FILES="$(find "${SEARCH_PATHS[@]}" -maxdepth 2 \( -type f -o -type d \) -perm -0002 2>/dev/null | paste -sd, - || true)"
         fi
         if [[ -z "$WW_FILES" ]]; then
-            pass "No world-writable cron or systemd unit files"
+            pass "No world-writable cron, systemd, profile, or local bin paths"
         else
-            fail "World-writable cron/unit file(s): $WW_FILES"
+            fail "World-writable cron/unit/system path(s): $WW_FILES" "accounts.world_writable_system_paths" "system_paths" "Remove world-write permissions (chmod o-w) on affected paths" "manual" "true"
         fi
 
         # Suspicious cron entries (remote script pipes or temp-dir script execution; never print command lines)
@@ -102,15 +102,22 @@ run_accounts_checks() {
             [[ -d "$wr" ]] && WEB_ROOTS+=("$wr")
         done
         if [[ "${#WEB_ROOTS[@]}" -gt 0 ]]; then
-            EXPOSED_GIT="$(find "${WEB_ROOTS[@]}" -xdev -maxdepth 3 -type d -name '.git' 2>/dev/null | paste -sd, - || true)"
+            EXPOSED_GIT=""
+            EXPOSED_DUMPS=""
+            while IFS= read -r _wr_item; do
+                [[ -n "$_wr_item" ]] || continue
+                case "${_wr_item##*/}" in
+                    .git) [[ -d "$_wr_item" ]] && EXPOSED_GIT+="${_wr_item}," ;;
+                    *.sql|*.sql.gz|*.dump) [[ -f "$_wr_item" ]] && EXPOSED_DUMPS+="${_wr_item}," ;;
+                esac
+            done < <(find "${WEB_ROOTS[@]}" -xdev -maxdepth 3 \( -type d -name '.git' -o -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.dump' \) \) -print 2>/dev/null || true)
             if [[ -n "$EXPOSED_GIT" ]]; then
-                fail "Exposed .git directory inside web root: $EXPOSED_GIT"
+                fail "Exposed .git directory inside web root: ${EXPOSED_GIT%,}"
             else
                 pass "No .git directories found in web roots"
             fi
-            EXPOSED_DUMPS="$(find "${WEB_ROOTS[@]}" -xdev -maxdepth 3 -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.dump' \) 2>/dev/null | paste -sd, - || true)"
             if [[ -n "$EXPOSED_DUMPS" ]]; then
-                fail "Exposed database dump file(s) inside web root: $EXPOSED_DUMPS"
+                fail "Exposed database dump file(s) inside web root: ${EXPOSED_DUMPS%,}"
             else
                 pass "No database dump files found in web roots"
             fi
@@ -152,10 +159,10 @@ run_accounts_checks() {
             BAD_SSH_DIRS_LIST=""
             BAD_AK_LIST=""
             for sd in "${SSH_DIRS[@]}"; do
-                if [[ -n "$(find "$sd" -maxdepth 0 -type d -perm /0077 2>/dev/null || true)" ]]; then
+                if [[ -d "$sd" ]] && perm_has_any "$sd" "0077"; then
                     BAD_SSH_DIRS_LIST+="${sd}"$'\n'
                 fi
-                if [[ -f "${sd}/authorized_keys" && -n "$(find "${sd}/authorized_keys" -maxdepth 0 -type f -perm /0022 2>/dev/null || true)" ]]; then
+                if [[ -f "${sd}/authorized_keys" ]] && perm_has_any "${sd}/authorized_keys" "0022"; then
                     BAD_AK_LIST+="${sd}/authorized_keys"$'\n'
                 fi
             done
@@ -214,7 +221,7 @@ run_accounts_checks() {
             for cred_rel in .aws/credentials .kube/config .docker/config.json .pgpass .my.cnf .netrc .git-credentials; do
                 cred_path="${cred_home}/${cred_rel}"
                 [[ -f "$cred_path" ]] || continue
-                if [[ -n "$(find "$cred_path" -maxdepth 0 -type f -perm /0077 2>/dev/null || true)" ]]; then
+                if [[ -f "$cred_path" ]] && perm_has_any "$cred_path" "0077"; then
                     CRED_BAD_LIST+="${cred_path}"$'\n'
                 fi
             done
@@ -237,7 +244,7 @@ run_accounts_checks() {
         TLS_KEY_BAD=""
         for tls_pat in /etc/letsencrypt/archive/*/privkey*.pem /etc/ssl/private/*.key /etc/ssl/private/*.pem; do
             [[ -f "$tls_pat" ]] || continue
-            if [[ -n "$(find "$tls_pat" -maxdepth 0 -type f -perm -0004 2>/dev/null || true)" ]]; then
+            if [[ -f "$tls_pat" ]] && perm_has_any "$tls_pat" "0004"; then
                 TLS_KEY_BAD+="${tls_pat}"$'\n'
             fi
         done
