@@ -15,6 +15,7 @@ FINISHED_AT = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H
 OUT_FORMAT = os.environ.get("SA_FORMAT", "text")
 JSON_OUT = os.environ.get("SA_JSON_OUT", "")
 MD_OUT = os.environ.get("SA_MD_OUT", "")
+CBOM_OUT = os.environ.get("SA_CBOM_OUT", "")
 STATE_FILE = os.environ.get("SA_STATE_FILE", "")
 COMPARE_STATE = os.environ.get("SA_COMPARE_STATE", "")
 EXCEPTIONS_FILE = os.environ.get("SA_EXCEPTIONS", "")
@@ -172,6 +173,8 @@ backup_rb_data = load_json_section("BACKUP_ROLLBACK")
 upstream_data = load_json_section("UPSTREAM")
 net_probe_data = load_json_section("NET_PROBES")
 provider_data = load_json_section("PROVIDER_BOUNDARY")
+crypto_cbom_data = load_json_section("CRYPTO_CBOM")
+host_sec_data = load_json_section("HOST_SEC")
 optional_modules = [
     ("credentials", cred_data),
     ("audit_fim", audit_fim_data),
@@ -179,6 +182,8 @@ optional_modules = [
     ("upstream", upstream_data),
     ("net_probes", net_probe_data),
     ("provider_boundary", provider_data),
+    ("crypto_cbom", crypto_cbom_data),
+    ("host_security", host_sec_data),
 ]
 
 # Collect skipped checks and partial coverage
@@ -430,6 +435,11 @@ changes = {
     "sudo_changed": False,
     "ssh_keys_added": [],
     "ssh_keys_removed": [],
+    "ssh_host_keys_added": [],
+    "ssh_host_keys_removed": [],
+    "cbom_added": [],
+    "cbom_removed": [],
+    "cbom_pq_status_changed": [],
     "firewall_changed": False,
     "proxy_configs_changed": [],
     "file_capabilities_added": [],
@@ -555,6 +565,17 @@ if prev_state is not None:
     cur_ak = set(cur_hs.get("ssh_authorized_keys_fingerprints") or [])
     changes["ssh_keys_added"] = sorted(cur_ak - prev_ak)
     changes["ssh_keys_removed"] = sorted(prev_ak - cur_ak)
+    if "ssh_host_key_fingerprints" in prev_hs and "ssh_host_key_fingerprints" in cur_hs:
+        prev_hk = set(prev_hs.get("ssh_host_key_fingerprints") or [])
+        cur_hk = set(cur_hs.get("ssh_host_key_fingerprints") or [])
+        changes["ssh_host_keys_added"] = sorted(cur_hk - prev_hk)
+        changes["ssh_host_keys_removed"] = sorted(prev_hk - cur_hk)
+        if changes["ssh_host_keys_added"] or changes["ssh_host_keys_removed"]:
+            emit_state_change_warn_hk = True
+        else:
+            emit_state_change_warn_hk = False
+    else:
+        emit_state_change_warn_hk = False
     if prev_hs.get("firewall_hash", "unknown") != cur_hs.get("firewall_hash", "unknown"):
         changes["firewall_changed"] = True
     prev_ph = prev_hs.get("proxy_config_hashes") or {}
@@ -646,6 +667,77 @@ if prev_state is not None:
                     f"Sensitive directory permission/owner changed since previous state (count={len(changes['sensitive_dir_perms_changed'])})",
                     ",".join(c["path"] for c in changes["sensitive_dir_perms_changed"][:10]),
                 )
+
+    if emit_state_change_warn_hk:
+        emit_state_change_warn(
+            "state.ssh_host_key_changed",
+            "ssh_host_keys",
+            f"SSH host key fingerprint(s) changed since previous state (added={len(changes['ssh_host_keys_added'])}, removed={len(changes['ssh_host_keys_removed'])})",
+            ",".join((changes["ssh_host_keys_added"] + changes["ssh_host_keys_removed"])[:6]),
+        )
+
+# Merge CBOM entries from crypto_cbom_check.py and live net_probes.py
+_cbom_by_id = {}
+for _ce in ((crypto_cbom_data.get("meta") or {}).get("cbom_entries") or []):
+    if isinstance(_ce, dict) and _ce.get("id"):
+        _cbom_by_id[str(_ce["id"])] = _ce
+for _pe in ((net_probe_data.get("meta") or {}).get("cbom_entries") or []):
+    if isinstance(_pe, dict) and _pe.get("id"):
+        _pid = str(_pe["id"])
+        if _pid not in _cbom_by_id or (_pe.get("verified_live") and not _cbom_by_id[_pid].get("verified_live")):
+            _cbom_by_id[_pid] = _pe
+cbom_entries = [_cbom_by_id[k] for k in sorted(_cbom_by_id.keys())]
+_cbom_by_pq = {}
+_cbom_by_purpose = {}
+_cbom_hndl_classical = 0
+_cbom_live = 0
+for _ce in cbom_entries:
+    _ps = str(_ce.get("pq_status") or "unknown")
+    _pp = str(_ce.get("purpose") or "unknown")
+    _cbom_by_pq[_ps] = _cbom_by_pq.get(_ps, 0) + 1
+    _cbom_by_purpose[_pp] = _cbom_by_purpose.get(_pp, 0) + 1
+    if _ce.get("hndl_relevant") and _ps == "classical":
+        _cbom_hndl_classical += 1
+    if _ce.get("verified_live"):
+        _cbom_live += 1
+cbom_summary = {
+    "total": len(cbom_entries),
+    "by_pq_status": _cbom_by_pq,
+    "by_purpose": _cbom_by_purpose,
+    "hndl_relevant_classical": _cbom_hndl_classical,
+    "verified_live": _cbom_live,
+}
+cbom_snapshot = {str(e["id"]): str(e.get("pq_status") or "unknown") for e in cbom_entries if e.get("id")}
+
+if prev_state is not None and isinstance(prev_state.get("cbom_snapshot"), dict):
+    _prev_cbom = prev_state["cbom_snapshot"]
+    changes["cbom_added"] = sorted(set(cbom_snapshot.keys()) - set(_prev_cbom.keys()))
+    changes["cbom_removed"] = sorted(set(_prev_cbom.keys()) - set(cbom_snapshot.keys()))
+    _cbom_regress = []
+    for _cid in sorted(set(cbom_snapshot.keys()) & set(_prev_cbom.keys())):
+        if _prev_cbom[_cid] != cbom_snapshot[_cid]:
+            changes["cbom_pq_status_changed"].append({"id": _cid, "from": _prev_cbom[_cid], "to": cbom_snapshot[_cid]})
+            if _prev_cbom[_cid] == "hybrid-pq" and cbom_snapshot[_cid] == "classical":
+                _cbom_regress.append(_cid)
+    if _cbom_regress:
+        findings.append({
+            "id": "state.cbom_pq_regression",
+            "severity": "WARN",
+            "category": "crypto",
+            "target": "cbom",
+            "message": f"Cryptographic inventory detected PQ regression (hybrid-pq -> classical): {', '.join(_cbom_regress[:8])}",
+            "evidence": ",".join(_cbom_regress[:8]),
+            "risk": "Traffic or services regressed from hybrid PQ protection to classical-only algorithms",
+            "recommendation": "Verify recent config or library updates and restore hybrid PQ configuration",
+            "fixability": "manual",
+            "approval_required": True,
+            "status": "new",
+            "alert": True,
+            "alert_reason": "state_drift",
+            "first_seen": FINISHED_AT,
+            "last_seen": FINISHED_AT,
+        })
+        changes["findings_new"].append("state.cbom_pq_regression")
 
 # Strip internal _state_key before output
 for f in findings:
@@ -799,6 +891,10 @@ report = {
     "upstream_summary": upstream_meta,
     "http_tls_dns": net_probe_meta,
     "provider_boundary_checklist": provider_meta.get("checklist") or [],
+    "crypto_inventory": {
+        "summary": cbom_summary,
+        "entries": cbom_entries,
+    },
     "skipped_checks": skipped,
     "partial_coverage": partial_reasons,
 }
@@ -826,7 +922,61 @@ state_out = {
         for l in (inventory.get("listeners") or []) if isinstance(l, dict)
     }),
     "host_snapshot": inventory.get("host_snapshot") or {},
+    "cbom_snapshot": cbom_snapshot,
 }
+
+def build_cyclonedx_cbom(rep):
+    ci = rep.get("crypto_inventory") or {}
+    entries = ci.get("entries") or []
+    components = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        purpose = str(e.get("purpose") or "unknown")
+        if purpose in ("key_establishment", "key_wrapping"):
+            primitive = "kem"
+        elif purpose == "authentication_signature":
+            primitive = "signature"
+        elif purpose == "artifact_signing":
+            primitive = "signature"
+        elif purpose == "symmetric_encryption":
+            primitive = "ae"
+        else:
+            primitive = "unknown"
+        components.append({
+            "type": "cryptographic-asset",
+            "bom-ref": str(e.get("id") or "crypto:unknown"),
+            "name": f"{e.get('protocol', 'unknown')}:{e.get('target', 'unknown')}",
+            "version": str(e.get("library") or "unknown"),
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "primitive": primitive,
+                },
+            },
+            "properties": [
+                {"name": "server-audit:endpoint_class", "value": str(e.get("endpoint_class") or "unknown")},
+                {"name": "server-audit:purpose", "value": purpose},
+                {"name": "server-audit:algorithm", "value": str(e.get("algorithm") or "unknown")},
+                {"name": "server-audit:pq_status", "value": str(e.get("pq_status") or "unknown")},
+                {"name": "server-audit:hndl_relevant", "value": "true" if e.get("hndl_relevant") else "false"},
+                {"name": "server-audit:verified_live", "value": "true" if e.get("verified_live") else "false"},
+            ],
+        })
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "metadata": {
+            "timestamp": rep.get("finished_at", FINISHED_AT),
+            "tools": [{"vendor": "server-audit", "name": "audit.sh", "version": str(rep.get("schema_version", "1.0"))}],
+            "properties": [
+                {"name": "server-audit:hndl_relevant_classical", "value": str((ci.get("summary") or {}).get("hndl_relevant_classical", 0))},
+                {"name": "server-audit:os_id", "value": str((rep.get("host") or {}).get("os_id", "unknown"))},
+            ],
+        },
+        "components": components,
+    }
 
 # Redact EVERYTHING recursively before writing or printing
 report = redact_obj(report)
@@ -939,6 +1089,20 @@ def render_markdown(rep):
             lines.append(f"- [ ] {item}")
         lines.append("")
 
+    ci = rep.get("crypto_inventory") or {}
+    c_entries = ci.get("entries") or []
+    if c_entries:
+        csum = ci.get("summary") or {}
+        lines.append("## Crypto Inventory (CBOM)")
+        lines.append("")
+        lines.append(f"- Total assets: `{csum.get('total', 0)}` | HNDL-relevant classical: `{csum.get('hndl_relevant_classical', 0)}` | Live verified: `{csum.get('verified_live', 0)}`")
+        lines.append("")
+        lines.append("| ID | Protocol | Purpose | Algorithm | Library | PQ Status | Live |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+        for ce in c_entries[:60]:
+            lines.append(f"| `{ce.get('id')}` | `{ce.get('protocol')}` | `{ce.get('purpose')}` | `{ce.get('algorithm')}` | `{ce.get('library')}` | `{ce.get('pq_status')}` | `{ce.get('verified_live')}` |")
+        lines.append("")
+
     ch = rep["changes"]
     if ch.get("compared_to") != "none":
         lines.append("## Changes Since Previous State")
@@ -1016,6 +1180,11 @@ def render_text(rep):
     if rb:
         out.append(f"[INFO] Rollback readiness: stateful={rb.get('stateful_services_count', 0)}, unpinned={rb.get('unpinned_containers', 0)}, no_healthcheck={rb.get('missing_healthchecks', 0)}, no_pre_update_snap={rb.get('missing_pre_update_snapshots', 0)}")
 
+    ci_sum = (rep.get("crypto_inventory") or {}).get("summary") or {}
+    if ci_sum.get("total", 0):
+        pq_s = ", ".join(f"{k}={v}" for k, v in sorted((ci_sum.get("by_pq_status") or {}).items()))
+        out.append(f"[INFO] Crypto inventory (CBOM): total={ci_sum.get('total', 0)}, hndl_classical={ci_sum.get('hndl_relevant_classical', 0)}, live={ci_sum.get('verified_live', 0)}" + (f" ({pq_s})" if pq_s else ""))
+
     ch = rep["changes"]
     if ch.get("compared_to") != "none":
         out.append(
@@ -1060,6 +1229,14 @@ if MD_OUT:
         write_atomic_0600(MD_OUT, render_markdown(report))
     except Exception as e:
         sys.stderr.write(f"ERROR: Failed to write --markdown-out {MD_OUT}: {e}\n")
+        sys.exit(2)
+
+if CBOM_OUT:
+    try:
+        cbom_doc = redact_obj(build_cyclonedx_cbom(report))
+        write_atomic_0600(CBOM_OUT, json.dumps(cbom_doc, indent=2) + "\n")
+    except Exception as e:
+        sys.stderr.write(f"ERROR: Failed to write --cbom-out {CBOM_OUT}: {e}\n")
         sys.exit(2)
 
 if STATE_FILE:

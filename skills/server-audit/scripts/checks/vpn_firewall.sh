@@ -1,3 +1,107 @@
+parse_wg_preshared_keys() {
+    # Reads `wg show <if> preshared-keys` on stdin.
+    # Strictly outputs ONLY counts: total<TAB>with_psk<TAB>without_psk.
+    # NEVER prints peer public keys or PSK values.
+    awk '
+        BEGIN { total=0; with_psk=0; without_psk=0 }
+        NF >= 2 {
+            total++
+            if ($2 == "(none)" || $2 == "none" || $2 == "") {
+                without_psk++
+            } else {
+                with_psk++
+            }
+        }
+        END { printf "%d\t%d\t%d\n", total, with_psk, without_psk }
+    '
+}
+
+check_metadata_fw_rules() {
+    # Inspects firewall rules text for OUTPUT/FORWARD drops targeting cloud metadata endpoints.
+    # Args: backend rules_text
+    local backend="${1:-unknown}"
+    local rules="${2:-}"
+    local ipv4_blocked="false" ipv6_blocked="false" ali_blocked="false" fwd_blocked="false"
+
+    case "$backend" in
+        nftables)
+            local nft_out="" nft_fwd=""
+            nft_out="$(awk '
+                BEGIN { d=0; in_ch=0; ch_d=0 }
+                {
+                    if (!in_ch && $0 ~ /hook[ \t]+output([ \t]|$)/) {
+                        in_ch=1
+                        ch_d=(d > 0 ? d : 1)
+                    }
+                    if (in_ch) print $0
+                    t=$0; o=gsub(/\{/, "", t); c=gsub(/\}/, "", t); d += o - c
+                    if (in_ch && d < ch_d) { in_ch=0 }
+                    if (d < 0) d=0
+                }
+            ' <<< "$rules")"
+            nft_fwd="$(awk '
+                BEGIN { d=0; in_ch=0; ch_d=0 }
+                {
+                    if (!in_ch && $0 ~ /hook[ \t]+forward([ \t]|$)/) {
+                        in_ch=1
+                        ch_d=(d > 0 ? d : 1)
+                    }
+                    if (in_ch) print $0
+                    t=$0; o=gsub(/\{/, "", t); c=gsub(/\}/, "", t); d += o - c
+                    if (in_ch && d < ch_d) { in_ch=0 }
+                    if (d < 0) d=0
+                }
+            ' <<< "$rules")"
+            local scope="${nft_out}"$'\n'"${nft_fwd}"
+            if grep -qE '(169\.254\.169\.254|169\.254\.42\.42|169\.254\.0\.0/16).*\b(drop|reject)\b' <<< "$scope"; then
+                ipv4_blocked="true"
+            fi
+            if grep -qiE 'fd00:ec2::254.*\b(drop|reject)\b' <<< "$scope"; then
+                ipv6_blocked="true"
+            fi
+            if grep -qE '100\.100\.100\.200.*\b(drop|reject)\b' <<< "$scope"; then
+                ali_blocked="true"
+            fi
+            if grep -qE '(169\.254\.169\.254|169\.254\.42\.42|169\.254\.0\.0/16|fd00:ec2::254|100\.100\.100\.200).*\b(drop|reject)\b' <<< "$nft_fwd"; then
+                fwd_blocked="true"
+            fi
+            ;;
+        iptables)
+            local ipt_scope="" ipt_fwd=""
+            ipt_scope="$(grep -E '^-A (OUTPUT|FORWARD|DOCKER-USER) .*-j (DROP|REJECT)' <<< "$rules" || true)"
+            ipt_fwd="$(grep -E '^-A (FORWARD|DOCKER-USER) .*-j (DROP|REJECT)' <<< "$rules" || true)"
+            if grep -qE -- '-d (169\.254\.169\.254(/32)?|169\.254\.42\.42(/32)?|169\.254\.0\.0/16)\b' <<< "$ipt_scope"; then
+                ipv4_blocked="true"
+            fi
+            if grep -qiE -- '-d fd00:ec2::254(/128)?\b' <<< "$ipt_scope"; then
+                ipv6_blocked="true"
+            fi
+            if grep -qE -- '-d 100\.100\.100\.200(/32)?\b' <<< "$ipt_scope"; then
+                ali_blocked="true"
+            fi
+            if grep -qE -- '-d (169\.254\.169\.254(/32)?|169\.254\.42\.42(/32)?|169\.254\.0\.0/16|fd00:ec2::254(/128)?|100\.100\.100\.200(/32)?)\b' <<< "$ipt_fwd"; then
+                fwd_blocked="true"
+            fi
+            ;;
+        ufw)
+            local ufw_out=""
+            ufw_out="$(grep -iE 'OUT.*(DENY|REJECT)' <<< "$rules" || true)"
+            if grep -qE '169\.254\.169\.254|169\.254\.42\.42|169\.254\.0\.0/16' <<< "$ufw_out"; then
+                ipv4_blocked="true"
+            fi
+            if grep -qiE 'fd00:ec2::254' <<< "$ufw_out"; then
+                ipv6_blocked="true"
+            fi
+            if grep -qE '100\.100\.100\.200' <<< "$ufw_out"; then
+                ali_blocked="true"
+            fi
+            ;;
+    esac
+
+    printf 'ipv4_blocked=%s;ipv6_blocked=%s;ali_blocked=%s;forward_blocked=%s' \
+        "$ipv4_blocked" "$ipv6_blocked" "$ali_blocked" "$fwd_blocked"
+}
+
 run_vpn_firewall_checks() {
     # VPN, intrusion prevention, and firewall (evaluated before OpenSSH so SSH_TAILSCALE_ONLY is accurate)
     set_category "vpn"
@@ -117,12 +221,145 @@ run_vpn_firewall_checks() {
         fi
     fi
 
+    SA_WG_SUMMARY=""
+    WG_TOTAL_IFACES=0
+    WG_TOTAL_PEERS=0
+    WG_PSK_PEERS=0
+    WG_NOPSK_PEERS=0
+    HAS_ROSENPASS="false"
+    if command -v rosenpass >/dev/null 2>&1 || command -v rp >/dev/null 2>&1 || [[ -d /etc/rosenpass ]]; then
+        if svc_is_active rosenpass || (command -v pgrep >/dev/null 2>&1 && pgrep -x rosenpass >/dev/null 2>&1); then
+            HAS_ROSENPASS="true"
+            pass "Rosenpass daemon active (rotates WireGuard PSKs for PQ forward secrecy)" "vpn.rosenpass.active" "rosenpass"
+        else
+            info "Rosenpass installed/configured but daemon is not active" "vpn.rosenpass.inactive" "rosenpass"
+        fi
+    fi
+
     if command -v wg >/dev/null 2>&1; then
         WG_IFACES="$(wg show interfaces 2>/dev/null || true)"
         if [[ -n "$WG_IFACES" ]]; then
             HAS_VPN="true"
             info "WireGuard active interface(s): $WG_IFACES"
+            for _wgi in $WG_IFACES; do
+                WG_TOTAL_IFACES=$((WG_TOTAL_IFACES + 1))
+                if [[ "$IS_ROOT" == "true" ]]; then
+                    _wg_counts="$(wg show "$_wgi" preshared-keys 2>/dev/null | parse_wg_preshared_keys || true)"
+                    if [[ -n "$_wg_counts" ]]; then
+                        IFS=$'\t' read -r _wt _wp _wn <<< "$_wg_counts"
+                        WG_TOTAL_PEERS=$((WG_TOTAL_PEERS + ${_wt:-0}))
+                        WG_PSK_PEERS=$((WG_PSK_PEERS + ${_wp:-0}))
+                        WG_NOPSK_PEERS=$((WG_NOPSK_PEERS + ${_wn:-0}))
+                    fi
+                fi
+            done
+            if [[ "$IS_ROOT" != "true" ]]; then
+                record_skipped "wireguard_psk" "requires root privileges"
+                record_partial "vpn" "requires_root" "wg show preshared-keys requires root"
+            elif [[ "$WG_TOTAL_PEERS" -gt 0 && "$WG_NOPSK_PEERS" -eq 0 ]]; then
+                if [[ "$HAS_ROSENPASS" == "true" ]]; then
+                    pass "WireGuard configures PresharedKey on all ${WG_PSK_PEERS}/${WG_TOTAL_PEERS} peer(s) with Rosenpass rotation (HNDL-resistant + PQ forward secrecy)" "vpn.wireguard.psk_all_rotating" "wireguard"
+                else
+                    pass "WireGuard configures 256-bit PresharedKey on all ${WG_PSK_PEERS}/${WG_TOTAL_PEERS} peer(s) (provides HNDL resistance; static PSKs lack PQ forward secrecy compared to Rosenpass rotating PSKs)" "vpn.wireguard.psk_all" "wireguard"
+                fi
+            elif [[ "$WG_NOPSK_PEERS" -gt 0 ]]; then
+                warn "WireGuard has ${WG_NOPSK_PEERS}/${WG_TOTAL_PEERS} peer(s) without PresharedKey (${WG_PSK_PEERS} with PSK); add 256-bit PSKs for HNDL resistance or Rosenpass for rotating PQ PSKs" "vpn.wireguard.psk_missing" "wireguard" "Configure WireGuard PresharedKey per peer or deploy Rosenpass for automated PQ PSK rotation" "manual" "true"
+            else
+                info "WireGuard interface(s) active with 0 configured peers" "vpn.wireguard.no_peers" "wireguard"
+            fi
         fi
+    fi
+    SA_WG_SUMMARY="ifaces=${WG_TOTAL_IFACES};peers=${WG_TOTAL_PEERS};psk=${WG_PSK_PEERS};rosenpass=${HAS_ROSENPASS}"
+
+    # NetBird (check Rosenpass / ML-KEM mode; never print peer names or IPs)
+    if command -v netbird >/dev/null 2>&1 || [[ -f /etc/netbird/config.json ]]; then
+        HAS_VPN="true"
+        NB_VER="$(netbird version 2>/dev/null | head -n 1 || echo unknown)"
+        info "NetBird: ${NB_VER}"
+        NB_RP="unknown"
+        if [[ -r /etc/netbird/config.json ]]; then
+            _nb_cfg="$(cat /etc/netbird/config.json 2>/dev/null || true)"
+            if grep -qiE '"RosenpassEnabled"[[:space:]]*:[[:space:]]*true' <<< "$_nb_cfg"; then
+                NB_RP="true"
+            elif grep -qiE '"RosenpassEnabled"[[:space:]]*:[[:space:]]*false' <<< "$_nb_cfg"; then
+                NB_RP="false"
+            fi
+        fi
+        if [[ "$NB_RP" == "true" ]]; then
+            pass "NetBird Rosenpass/ML-KEM mode is enabled" "vpn.netbird.rosenpass_enabled" "netbird"
+        elif [[ "$NB_RP" == "false" ]]; then
+            warn "NetBird Rosenpass/ML-KEM mode is disabled (classical WireGuard only)" "vpn.netbird.rosenpass_disabled" "netbird" "Enable --enable-rosenpass in NetBird for PQ PSK rotation" "manual" "true"
+        else
+            info "NetBird Rosenpass/ML-KEM status could not be determined from /etc/netbird/config.json" "vpn.netbird.rosenpass_unknown" "netbird"
+        fi
+    fi
+
+    # Headscale coordination server
+    if command -v headscale >/dev/null 2>&1 || svc_is_active headscale; then
+        HS_VER="$(headscale version 2>/dev/null | head -n 1 || echo unknown)"
+        info "Headscale: ${HS_VER} (tunnel PQ depends on Tailscale 1.106+ client peers)" "vpn.headscale.present" "headscale"
+    fi
+
+    # OpenVPN
+    if command -v openvpn >/dev/null 2>&1 || [[ -d /etc/openvpn/server ]]; then
+        HAS_VPN="true"
+        OVPN_VER_RAW="$(openvpn --version 2>/dev/null | head -n 3 || true)"
+        OVPN_VER="$(head -n 1 <<< "$OVPN_VER_RAW" || echo unknown)"
+        OVPN_OSSL="$(grep -oE 'OpenSSL [0-9]+\.[0-9]+\.[0-9]+' <<< "$OVPN_VER_RAW" | head -n 1 || echo "$OPENSSL_VER")"
+        info "OpenVPN: ${OVPN_VER} (TLS: ${OVPN_OSSL:-unknown})"
+        OVPN_CONFS=()
+        for _oc in /etc/openvpn/*.conf /etc/openvpn/server/*.conf; do
+            [[ -f "$_oc" && -r "$_oc" ]] && OVPN_CONFS+=("$_oc")
+        done
+        if [[ "${#OVPN_CONFS[@]}" -gt 0 ]]; then
+            _ovpn_body="$(grep -hE -v '^[[:space:]]*(#|;|$)' "${OVPN_CONFS[@]}" 2>/dev/null || true)"
+            if grep -qE '^[[:space:]]*tls-crypt-v2([[:space:]]|$)' <<< "$_ovpn_body"; then
+                pass "OpenVPN configures tls-crypt-v2 (control-channel PQ-hardened obfuscation/auth)" "vpn.openvpn.tls_crypt_v2" "openvpn"
+            elif grep -qE '^[[:space:]]*(tls-crypt|tls-auth)([[:space:]]|$)' <<< "$_ovpn_body"; then
+                info "OpenVPN uses tls-crypt/tls-auth (consider tls-crypt-v2 for per-client wrapping)" "vpn.openvpn.tls_crypt" "openvpn"
+            else
+                warn "OpenVPN config lacks tls-crypt-v2 / tls-crypt / tls-auth" "vpn.openvpn.no_tls_crypt" "openvpn" "Enable tls-crypt-v2 to authenticate and obfuscate control channel packets" "manual" "true"
+            fi
+            if grep -qE '^[[:space:]]*tls-version-min[[:space:]]+1\.[01]\b' <<< "$_ovpn_body"; then
+                fail "OpenVPN allows deprecated TLS 1.0/1.1 (tls-version-min)" "vpn.openvpn.legacy_tls" "openvpn" "Set tls-version-min 1.3 (or 1.2 minimum)" "manual" "true"
+            elif is_openssl_35_plus "${OVPN_OSSL:-}"; then
+                if grep -qE '^[[:space:]]*tls-version-min[[:space:]]+1\.3\b' <<< "$_ovpn_body"; then
+                    pass "OpenVPN enforces TLS 1.3 with OpenSSL 3.5+ (ML-KEM capable)" "vpn.openvpn.tls13_pq" "openvpn"
+                else
+                    info "OpenVPN linked OpenSSL 3.5+ supports TLS 1.3 ML-KEM; verify tls-version-min and negotiated group" "vpn.openvpn.pq_verify" "openvpn"
+                fi
+            else
+                info "OpenVPN TLS library lacks OpenSSL 3.5+ X25519MLKEM768 support" "vpn.openvpn.classical_tls" "openvpn"
+            fi
+        fi
+    fi
+
+    # strongSwan IKEv2 (RFC 9370 additional key exchange)
+    if command -v swanctl >/dev/null 2>&1 || command -v ipsec >/dev/null 2>&1 || [[ -f /etc/swanctl/swanctl.conf || -f /etc/ipsec.conf ]]; then
+        HAS_VPN="true"
+        SSWAN_VER="$(swanctl --version 2>/dev/null | head -n 1 || ipsec --version 2>/dev/null | head -n 1 || echo unknown)"
+        info "strongSwan: ${SSWAN_VER}"
+        SSWAN_BODY=""
+        for _sc in /etc/swanctl/swanctl.conf /etc/swanctl/conf.d/*.conf /etc/ipsec.conf; do
+            [[ -f "$_sc" && -r "$_sc" ]] && SSWAN_BODY+="$(grep -vE '^[[:space:]]*(#|$)' "$_sc" 2>/dev/null || true)"$'\n'
+        done
+        if [[ -n "$SSWAN_BODY" ]]; then
+            if grep -qiE 'ke[0-9]*_?mlkem|mlkem(512|768|1024)' <<< "$SSWAN_BODY"; then
+                pass "strongSwan IKEv2 configures RFC 9370 additional key exchange with ML-KEM" "vpn.strongswan.rfc9370_mlkem" "strongswan"
+            else
+                info "strongSwan IKEv2 appears classical-only (no RFC 9370 ML-KEM additional key exchange configured)" "vpn.strongswan.classical_only" "strongswan"
+            fi
+        fi
+    fi
+
+    # Nebula / ZeroTier (classical-only INFO)
+    if command -v nebula >/dev/null 2>&1 || svc_is_active nebula; then
+        HAS_VPN="true"
+        info "Nebula overlay detected (classical-only Noise/X25519 key exchange; no native PQ KEM)" "vpn.nebula.classical_only" "nebula"
+    fi
+    if command -v zerotier-cli >/dev/null 2>&1 || command -v zerotier-one >/dev/null 2>&1 || svc_is_active zerotier-one; then
+        HAS_VPN="true"
+        info "ZeroTier overlay detected (classical-only key exchange; no native PQ KEM)" "vpn.zerotier.classical_only" "zerotier"
     fi
 
     HAS_IPS="false"
@@ -483,11 +720,6 @@ run_vpn_firewall_checks() {
                 if grep -qiE '^22(/tcp)?[[:space:]]+ALLOW[[:space:]]+Anywhere' <<< "$UFW_OUT"; then
                     FW_PUBLIC_SSH="true"
                 fi
-                if [[ -f /usr/local/bin/cdn-whitelist.sh || -f /opt/cdn-whitelist.sh ]]; then
-                    if grep -qiE '^(80|443)(/tcp)?[[:space:]]+ALLOW[[:space:]]+Anywhere' <<< "$UFW_OUT"; then
-                        fail "CDN bypass in ufw: port 80/443 allowed from Anywhere alongside CDN whitelist script"
-                    fi
-                fi
             else
                 warn "ufw service is running but ufw status is inactive"
             fi
@@ -597,11 +829,46 @@ run_vpn_firewall_checks() {
         fi
     fi
 
-    # Priority 7: Provider boundary verification (always unverified without approved provider API)
+    # Cloud metadata / SSRF egress firewall rule inspection (read-only)
     PROVIDER_VENDOR="unknown"
+    PROVIDER_PRODUCT="unknown"
     if [[ -r /sys/class/dmi/id/sys_vendor ]]; then
         PROVIDER_VENDOR="$(head -n 1 /sys/class/dmi/id/sys_vendor 2>/dev/null | tr -d '\r\n' || echo unknown)"
     fi
+    if [[ -r /sys/class/dmi/id/product_name ]]; then
+        PROVIDER_PRODUCT="$(head -n 1 /sys/class/dmi/id/product_name 2>/dev/null | tr -d '\r\n' || echo unknown)"
+    fi
+    IS_CLOUD_HINT="false"
+    if grep -qiE '(amazon|ec2|google|microsoft|azure|digitalocean|hetzner|scaleway|vultr|linode|akamai|oracle|alibaba|openstack|qemu|kvm)' <<< "${PROVIDER_VENDOR} ${PROVIDER_PRODUCT}"; then
+        IS_CLOUD_HINT="true"
+    fi
+    HAS_CONTAINER_RT="false"
+    if (command -v docker >/dev/null 2>&1 && svc_is_active docker) || (command -v podman >/dev/null 2>&1); then
+        HAS_CONTAINER_RT="true"
+    fi
+    if [[ "$IS_ROOT" == "true" && "$FW_PRIMARY" != "none" ]]; then
+        META_FW_RES=""
+        if [[ "$FW_NFT_ACTIVE" == "true" && -n "${NFT_RULESET:-}" ]]; then
+            META_FW_RES="$(check_metadata_fw_rules nftables "$NFT_RULESET")"
+        elif [[ "$FW_IPT_ACTIVE" == "true" ]]; then
+            META_FW_RES="$(check_metadata_fw_rules iptables "${IPT_RULES:-}"$'\n'"${IP6T_RULES:-}")"
+        elif [[ "$FW_UFW_ACTIVE" == "true" && -n "${UFW_OUT:-}" ]]; then
+            META_FW_RES="$(check_metadata_fw_rules ufw "$UFW_OUT")"
+        fi
+        if [[ -n "$META_FW_RES" ]]; then
+            if grep -q 'ipv4_blocked=true' <<< "$META_FW_RES"; then
+                pass "Host firewall blocks egress to cloud metadata endpoint 169.254.169.254 (${META_FW_RES})" "firewall.metadata_egress_blocked" "firewall"
+            elif [[ "${FW_EGRESS_RESTRICTED:-false}" == "true" ]]; then
+                pass "Host firewall default-deny egress policy restricts cloud metadata endpoints" "firewall.metadata_egress_blocked" "firewall"
+            elif [[ "$IS_CLOUD_HINT" == "true" || "$HAS_CONTAINER_RT" == "true" ]]; then
+                warn "No host firewall OUTPUT/FORWARD block for cloud metadata endpoints (169.254.169.254, 169.254.42.42, fd00:ec2::254, 100.100.100.200); containers and local apps may reach instance metadata (vendor_hint=${PROVIDER_VENDOR})" "firewall.metadata_egress_unblocked" "firewall" "Add OUTPUT/FORWARD drop rules for 169.254.169.254, 169.254.42.42, fd00:ec2::254, and 100.100.100.200 for untrusted app/container users (or enforce IMDSv2 hop-limit=1)" "manual" "true"
+            else
+                info "No host firewall OUTPUT/FORWARD block for cloud metadata endpoints (169.254.169.254, 169.254.42.42, fd00:ec2::254, 100.100.100.200)" "firewall.metadata_egress_unblocked" "firewall"
+            fi
+        fi
+    fi
+
+    # Priority 7: Provider boundary verification (always unverified without approved provider API)
     info "Provider/cloud boundary firewall rules are unverified without approved provider API access (vendor_hint=${PROVIDER_VENDOR}); review manual checklist" "firewall.provider_boundary_unverified" "provider_boundary"
     if [[ "$FW_PRIMARY" == "none" ]]; then
         record_partial "provider_boundary" "unverified_no_host_firewall" "No active host firewall and provider security groups cannot be verified without API access"

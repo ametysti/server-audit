@@ -15,6 +15,7 @@ VERIFY_BACKUP_ARCHIVE=""
 OUTPUT_FORMAT="text"
 JSON_OUT=""
 MARKDOWN_OUT=""
+CBOM_OUT=""
 STATE_FILE=""
 COMPARE_STATE=""
 EXCEPTIONS_FILE=""
@@ -22,6 +23,8 @@ CHANGES_ONLY="false"
 REMINDER_DAYS="30"
 CVE_MAX_PACKAGES="600"
 PREFER_FIREWALL=""
+PROBE_TLS_LOCAL="false"
+PROBE_METADATA="false"
 
 PASS_COUNT=0
 WARN_COUNT=0
@@ -41,7 +44,12 @@ BACKUP_ROLLBACK_RESULT_JSON="{}"
 UPSTREAM_RESULT_JSON="{}"
 NET_PROBE_RESULT_JSON="{}"
 PROVIDER_BOUNDARY_JSON="{}"
+CRYPTO_CBOM_RESULT_JSON="{}"
+HOST_SEC_RESULT_JSON="{}"
 MODULES_META_JSON="{}"
+SA_SSH_META=""
+SA_WG_SUMMARY=""
+SA_PROXY_META=""
 
 usage() {
     cat <<'EOF'
@@ -68,6 +76,7 @@ Options:
   --format <text|json|markdown> Output format written to stdout (default: text).
   --json-out <path>             Write structured JSON report (mode 0600).
   --markdown-out <path>         Write Markdown report (mode 0600).
+  --cbom-out <path>             Write CycloneDX 1.6 CBOM JSON (mode 0600).
   --state-file <path>           Load previous state (if present), compute diff,
                                 and save updated state (mode 0600).
   --compare-state <path>        Read-only diff against an existing state file
@@ -89,8 +98,12 @@ Options:
   --probe-http <url>            Opt-in scoped HTTP/TLS probe for headers, cert
                                 match, and cookie attributes (repeatable).
   --probe-dns <domain>          Opt-in scoped DNS probe for CAA, DNSSEC,
-                                dangling CNAME, and private IP exposure
-                                (repeatable).
+                                dangling CNAME, mail records, and private IP
+                                exposure (repeatable).
+  --probe-tls-local             Opt-in live openssl s_client TLS/PQ handshake
+                                check against local TLS listeners.
+  --probe-metadata              Opt-in active HTTP check for link-local cloud
+                                metadata reachability (never prints body).
   --backup-evidence <path>      Optional JSON file attesting remote backup age,
                                 restore-test results, immutability, and
                                 recovery readiness metadata.
@@ -145,6 +158,16 @@ parse_cli_args() {
             MARKDOWN_OUT="$2"
             shift
             ;;
+        --cbom-out)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "ERROR: --cbom-out requires a file path." >&2
+                exit 2
+            fi
+            CBOM_OUT="$2"
+            shift
+            ;;
+        --probe-tls-local) PROBE_TLS_LOCAL="true" ;;
+        --probe-metadata) PROBE_METADATA="true" ;;
         --state-file)
             if [[ $# -lt 2 || -z "${2:-}" ]]; then
                 echo "ERROR: --state-file requires a file path." >&2
@@ -329,8 +352,8 @@ fi
     fi
 
     if [[ "$HAS_PYTHON3" != "true" ]]; then
-        if [[ "$OUTPUT_FORMAT" != "text" || -n "$JSON_OUT" || -n "$MARKDOWN_OUT" || -n "$STATE_FILE" || -n "$COMPARE_STATE" || -n "$EXCEPTIONS_FILE" || "$CHANGES_ONLY" == "true" || "$CHECK_CVES" == "true" || "${#PROBE_HTTP_URLS[@]}" -gt 0 || "${#PROBE_DNS_DOMAINS[@]}" -gt 0 || -n "$BACKUP_EVIDENCE_FILE" || -n "$VERIFY_BACKUP_ARCHIVE" ]]; then
-            echo "ERROR: python3 (3.7+) is required for --format json/markdown, --json-out, --markdown-out, --state-file, --compare-state, --exceptions, --changes-only, --check-cves, --probe-http, --probe-dns, --backup-evidence, and --verify-backup-archive." >&2
+        if [[ "$OUTPUT_FORMAT" != "text" || -n "$JSON_OUT" || -n "$MARKDOWN_OUT" || -n "$CBOM_OUT" || -n "$STATE_FILE" || -n "$COMPARE_STATE" || -n "$EXCEPTIONS_FILE" || "$CHANGES_ONLY" == "true" || "$CHECK_CVES" == "true" || "${#PROBE_HTTP_URLS[@]}" -gt 0 || "${#PROBE_DNS_DOMAINS[@]}" -gt 0 || "$PROBE_TLS_LOCAL" == "true" || "$PROBE_METADATA" == "true" || -n "$BACKUP_EVIDENCE_FILE" || -n "$VERIFY_BACKUP_ARCHIVE" ]]; then
+            echo "ERROR: python3 (3.7+) is required for --format json/markdown, --json-out, --markdown-out, --cbom-out, --state-file, --compare-state, --exceptions, --changes-only, --check-cves, --probe-http, --probe-dns, --probe-tls-local, --probe-metadata, --backup-evidence, and --verify-backup-archive." >&2
             exit 2
         fi
     fi

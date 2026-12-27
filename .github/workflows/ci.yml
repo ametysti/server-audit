@@ -28,10 +28,15 @@ jobs:
         image:
           - debian:12
           - debian:13
+          - ubuntu:22.04
           - ubuntu:24.04
-          - alpine:latest
+          - ubuntu:26.04
           - rockylinux:9
-          - fedora:latest
+          - rockylinux:10
+          - almalinux:9
+          - almalinux:10
+          - amazonlinux:2023
+          - alpine:latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Pull ${{ matrix.image }}
@@ -79,3 +84,90 @@ jobs:
           fi
           rm -f "$err_bd"
           echo "[OK] $img (multi-file and standalone bundle, 0 stderr bytes)"
+
+  populated-server-matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12
+          - debian:13
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - ubuntu:26.04
+          - rockylinux:9
+          - rockylinux:10
+          - almalinux:9
+          - almalinux:10
+          - amazonlinux:2023
+          - alpine:latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Pull ${{ matrix.image }}
+        run: docker pull "${{ matrix.image }}"
+      - name: Build standalone release bundle
+        run: bash scripts/build.sh --out dist/audit.sh
+      - name: Test populated server environment on ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          img="${{ matrix.image }}"
+          case "$img" in
+            debian:*|ubuntu:*)
+              pkg_setup="export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 openssl openssh-server iproute2 nftables procps logrotate ca-certificates >/dev/null"
+              ;;
+            alpine:*)
+              pkg_setup="apk add --no-cache -q bash python3 openssl openssh-server iproute2 nftables procps-ng logrotate ca-certificates"
+              ;;
+            rockylinux:*|almalinux:*|amazonlinux:*)
+              pkg_setup="dnf -q -y install --allowerasing python3 openssl openssh-server iproute nftables procps-ng logrotate ca-certificates >/dev/null"
+              ;;
+            *)
+              echo "ERROR: unsupported matrix image $img" >&2
+              exit 1
+              ;;
+          esac
+          ssh_setup="mkdir -p /run/sshd && ssh-keygen -A >/dev/null 2>&1"
+
+          run_populated_check() {
+            local mode="$1"
+            local out_json err_file rc=0
+            out_json="$(mktemp)"
+            err_file="$(mktemp)"
+            if [[ "$mode" == "multi-file" ]]; then
+              docker run --rm --pull=never -v "$PWD/skills/server-audit/scripts:/sa:ro" "$img" sh -c "(${pkg_setup}) >/tmp/pkg.log 2>&1 || { cat /tmp/pkg.log >&2; exit 10; }; ${ssh_setup} && d=\$(mktemp -d) && cd \"\$d\" && { rc=0; bash /sa/audit.sh --format json || rc=\$?; [ -z \"\$(ls -A \"\$d\")\" ] || { echo LEFTOVER_FILES >&2; exit 9; }; rm -rf \"\$d\"; exit \$rc; }" >"$out_json" 2>"$err_file" || rc=$?
+            else
+              docker run --rm --pull=never -v "$PWD/dist/audit.sh:/sa-bundle.sh:ro" "$img" sh -c "(${pkg_setup}) >/tmp/pkg.log 2>&1 || { cat /tmp/pkg.log >&2; exit 10; }; ${ssh_setup} && d=\$(mktemp -d) && cd \"\$d\" && { rc=0; bash -s -- --format json < /sa-bundle.sh || rc=\$?; [ -z \"\$(ls -A \"\$d\")\" ] || { echo LEFTOVER_FILES >&2; exit 9; }; rm -rf \"\$d\"; exit \$rc; }" >"$out_json" 2>"$err_file" || rc=$?
+            fi
+            if [[ ! "$rc" =~ ^[0134]$ ]]; then
+              echo "ERROR: populated $mode $img exited $rc" >&2
+              cat "$err_file" >&2
+              rm -f "$out_json" "$err_file"
+              exit 1
+            fi
+            if [[ -s "$err_file" ]]; then
+              echo "ERROR: populated $mode $img wrote to stderr:" >&2
+              cat "$err_file" >&2
+              rm -f "$out_json" "$err_file"
+              exit 1
+            fi
+            python3 - "$out_json" "$img" "$mode" <<'PY'
+          import json, sys
+          path, img, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(path, "r", encoding="utf-8") as f:
+              doc = json.load(f)
+          for k in ("schema_version", "findings", "inventory", "coverage"):
+              assert k in doc, f"{img} {mode}: missing {k}"
+          cov = doc["coverage"]
+          assert cov.get("host_security") == "verified", f"{img} {mode}: host_security={cov.get('host_security')}"
+          assert cov.get("cbom") == "verified", f"{img} {mode}: cbom={cov.get('cbom')}"
+          assert cov.get("credentials") in ("verified", "partial"), f"{img} {mode}: credentials={cov.get('credentials')}"
+          cats = {f.get("category") for f in doc["findings"] if isinstance(f, dict)}
+          assert "ssh" in cats, f"{img} {mode}: ssh checks did not run (cats={sorted(cats)})"
+          PY
+            rm -f "$out_json" "$err_file"
+          }
+
+          run_populated_check "multi-file"
+          run_populated_check "bundle"
+          echo "[OK] populated $img (multi-file and standalone bundle, 0 stderr bytes)"

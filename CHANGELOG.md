@@ -2,6 +2,25 @@
 
 All notable changes to `server-audit` are documented in this file.
 
+## Unreleased - 2026-12-28
+
+### Added
+
+- SSH hardening depth: `LoginGraceTime`, `MaxStartups`, `ClientAliveInterval`, `StrictModes`, `GatewayPorts`, `X11UseLocalhost`, `UseDNS`, `GSSAPIAuthentication`, weak ciphers/MACs/KEX checks, host key file strength, `.rhosts`/`hosts.equiv` wildcard trust, `TrustedUserCAKeys` and `AuthorizedKeysCommand` writability, and OpenSSH version-range advisories (regreSSHion, CVE-2025-26465/26466, Terrapin; distro backport verification required).
+- Account and privilege-escalation depth: PAM `nullok`, group/world-writable critical configs (`sudoers`, `sshd`, PAM, loader, DNS, package-manager, sysctl), expanded world-writable system paths, SUID/SGID GTFOBins and custom-path binaries, and local privesc version advisories for pkexec, sudo, and glibc.
+- Service exposure depth: Vault, Nomad, Kubernetes API/kubelet, etcd peer, Portainer/Supervisor/MinIO, Grafana, CouchDB, Webmin, Proxmox, and Docker registry ports; anonymous FTP, default SNMP communities, unauthenticated rsync, remote RabbitMQ guest, disabled Consul ACLs, Vault TLS disabled, and etcd client-cert-auth checks.
+- AI, MCP, and automation server checks: exposed LiteLLM (`:4000`), n8n (`:5678`), Ray dashboard (`:8265`), and Gradio/Langflow (`:7860`) listeners; wildcard `OLLAMA_HOST` systemd detection, unauthenticated non-loopback `vllm`, network-exposed MCP server processes, and public root-run AI/ML containers.
+- Modern Linux persistence, kernel, and supply-chain checks: suspicious executable Python `.pth` files in `site-packages`/`dist-packages`/venvs (paths only), high-risk Linux file capabilities (`getcap`), custom/writable systemd generators, systemd user lingering, writable `/etc/update-motd.d` scripts, `kernel.io_uring_disabled`, cross-distro unprivileged user namespace checks (`unprivileged_userns_clone`, Ubuntu `apparmor_restrict_unprivileged_userns`, RHEL `user.max_user_namespaces`), eBPF pinned/loaded program visibility, and expanded AI/cloud CLI credential paths (`gh`, `gcloud`, `azure`, Vault, Hugging Face, Claude, Codex) plus `lastlog2` support for EL 10.
+- Container hardening depth: raw/elevated host device mappings, GPU passthrough visibility, missing `no-new-privileges:true` summary, and Docker daemon `no-new-privileges`/`userns-remap` checks.
+- OSV CVE expansion: RHEL (`Red Hat`) host/container ecosystem mapping and pure-Python `pnpm-lock.yaml` (v6/v9) and `yarn.lock` (v1/Berry) lockfile parsers.
+- Live sysctl checks and `--fix` baseline entries for `kernel.perf_event_paranoid`, `vm.mmap_min_addr`, `send_redirects`, `log_martians`, `tcp_rfc1337`, and `icmp_echo_ignore_broadcasts`, plus generalized `node_exporter` / `prometheus-node-exporter` and EL 10 `dnf needs-restarting` detection.
+- Server-focused CI matrix testing both bare minimal and populated server containers across 11 Linux server distributions (Debian 12/13, Ubuntu 22.04/24.04/26.04, Rocky Linux 9/10, AlmaLinux 9/10, Amazon Linux 2023, Alpine latest).
+- Agent guidance in `SKILL.md` for triage workflow, role-based playbooks, AI-assisted attack paths, and interpretation of the new findings.
+
+### Removed
+
+- Desktop and personal-host checks removed for server focus: Fedora and Arch (`pacman`) support, `x11vnc`, RDP (`:3389`), swap hibernation (`resume=`), and personal hardcoded timers/scripts (`cdn-whitelist.timer`, `cdn-whitelist.sh`, `unattended-reboot.timer`, `bark-monitor.timer`).
+
 ## 0.2.0 - 2026-12-26
 
 ### Added

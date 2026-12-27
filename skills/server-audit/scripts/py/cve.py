@@ -33,7 +33,18 @@ def map_os_release_to_osv(os_release_text):
     if oid in ("rocky", "almalinux") and vid:
         maj = vid.split(".")[0]
         return ("Rocky Linux:" if oid == "rocky" else "AlmaLinux:") + maj
+    if oid == "rhel" and vid:
+        return "Red Hat"
     return None
+
+def ecosystem_matches(pkg_eco, target_eco):
+    if not pkg_eco or not target_eco:
+        return False
+    if pkg_eco == target_eco:
+        return True
+    if target_eco == "Red Hat" and str(pkg_eco).startswith("Red Hat"):
+        return True
+    return False
 
 def parse_dpkg_status(text):
     pkgs = []
@@ -163,7 +174,8 @@ def triage_container_osv(cvm, rec, im_ref, im_dig, img_slug, eco_filter, scanner
         urgency = ""
         for a in vd.get("affected", []) or []:
             pkg = a.get("package", {})
-            if pkg.get("ecosystem") not in ecos or pkg.get("name") not in pkg_names:
+            p_eco = pkg.get("ecosystem")
+            if not any(ecosystem_matches(p_eco, e) for e in ecos) or pkg.get("name") not in pkg_names:
                 continue
             urgency = str((a.get("ecosystem_specific") or {}).get("urgency", "")).lower()
             for rng in a.get("ranges", []) or []:
@@ -504,8 +516,90 @@ def parse_gemfile_lock(text):
                 out.append(("RubyGems", m.group(1), m.group(2)))
     return out
 
+def parse_pnpm_lock(text):
+    out = []
+    seen = set()
+    in_packages = False
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw.startswith(" "):
+            in_packages = raw.strip() == "packages:"
+            continue
+        if not in_packages:
+            continue
+        # Only parse top-level package keys (2-space indent)
+        if not raw.startswith("  ") or raw.startswith("    "):
+            continue
+        key = raw.strip().rstrip(":").strip("'\"")
+        if not key or key.startswith(("file:", "link:", "workspace:")):
+            continue
+        # Strip peer-dependency suffix like (react@18.2.0) or _react@18.2.0
+        key = key.split("(", 1)[0]
+        if key.startswith("/"):
+            key = key[1:]
+        # Handle pnpm v6/v9 "@scope/pkg@1.2.3" or "pkg@1.2.3"
+        if key.startswith("@"):
+            rest = key[1:]
+            if "@" not in rest:
+                continue
+            pkg_part, ver_part = rest.rsplit("@", 1)
+            name = "@" + pkg_part
+        else:
+            if "@" not in key:
+                continue
+            name, ver_part = key.rsplit("@", 1)
+        ver = ver_part.split("_", 1)[0].strip()
+        if name and ver and re.match(r"^[0-9]", ver):
+            rec = ("npm", name, ver)
+            if rec not in seen:
+                seen.add(rec)
+                out.append(rec)
+    return out
+
+
+def parse_yarn_lock(text):
+    out = []
+    seen = set()
+    cur_names = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#") or s.startswith("__metadata"):
+            cur_names = []
+            continue
+        if not raw.startswith(" "):
+            cur_names = []
+            header = s.rstrip(":")
+            for part in header.split(","):
+                tok = part.strip().strip("'\"")
+                if not tok:
+                    continue
+                if tok.startswith("@"):
+                    rest = tok[1:]
+                    if "@" in rest:
+                        name = "@" + rest.split("@", 1)[0]
+                        cur_names.append(name)
+                elif "@" in tok:
+                    name = tok.split("@", 1)[0]
+                    cur_names.append(name)
+            continue
+        if cur_names:
+            m = re.match(r'^version[:\s]+["\']?([0-9][A-Za-z0-9._+-]*)["\']?$', s)
+            if m:
+                ver = m.group(1)
+                for name in cur_names:
+                    rec = ("npm", name, ver)
+                    if rec not in seen:
+                        seen.add(rec)
+                        out.append(rec)
+                cur_names = []
+    return out
+
+
 LOCKFILE_PARSERS = {
     "package-lock.json": parse_package_lock,
+    "pnpm-lock.yaml": parse_pnpm_lock,
+    "yarn.lock": parse_yarn_lock,
     "requirements.txt": parse_requirements_txt,
     "go.mod": parse_go_mod,
     "Cargo.lock": lambda t: parse_toml_package_blocks(t, "crates.io"),
@@ -639,6 +733,13 @@ elif os_id == "alpine" and ver_id:
 elif os_id in ("rocky", "almalinux") and ver_id:
     maj = ver_id.split(".")[0]
     ecosystem = ("Rocky Linux:" if os_id == "rocky" else "AlmaLinux:") + maj
+    r = run_cmd(["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"])
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2 and parts[0] and parts[1]:
+            pkgs.append((parts[0], parts[1]))
+elif os_id == "rhel" and ver_id:
+    ecosystem = "Red Hat"
     r = run_cmd(["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"])
     for line in r.stdout.splitlines():
         parts = line.split("\t")
@@ -913,7 +1014,7 @@ for vid, vd in details.items():
     pkg_names = {p.split("@", 1)[0] for p in vuln_map[vid]}
     for a in vd.get("affected", []) or []:
         pkg = a.get("package", {})
-        if pkg.get("ecosystem") != ecosystem or pkg.get("name") not in pkg_names:
+        if not ecosystem_matches(pkg.get("ecosystem"), ecosystem) or pkg.get("name") not in pkg_names:
             continue
         urgency = str((a.get("ecosystem_specific") or {}).get("urgency", "")).lower()
         for rng in a.get("ranges", []) or []:

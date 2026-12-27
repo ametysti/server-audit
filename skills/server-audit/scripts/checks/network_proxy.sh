@@ -1,3 +1,35 @@
+ftp_conf_anonymous_enabled() {
+    local ff="$1"
+    [[ -f "$ff" && -r "$ff" ]] || return 1
+    if grep -qiE '^[[:space:]]*(anonymous_enable|AnonymousOnly|Anonymous)[[:space:]]*=?[[:space:]]*(YES|yes|on|true|1)([[:space:]]|$)' "$ff" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+snmp_conf_default_community() {
+    local sf="$1"
+    [[ -f "$sf" && -r "$sf" ]] || return 1
+    if grep -qiE '^[[:space:]]*(rocommunity|rwcommunity|rocommunity6|rwcommunity6)[[:space:]]+(public|private)([[:space:]]|$)' "$sf" 2>/dev/null; then
+        return 0
+    fi
+    if grep -qiE '^[[:space:]]*com2sec[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+(public|private)([[:space:]]|$)' "$sf" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+rsync_conf_no_auth() {
+    local rf="$1"
+    [[ -f "$rf" && -r "$rf" ]] || return 1
+    local body
+    body="$(grep -vE '^[[:space:]]*(#|;|$)' "$rf" 2>/dev/null || true)"
+    if grep -qE '^[[:space:]]*\[[^]]+\]' <<< "$body" && ! grep -qiE '^[[:space:]]*(auth[[:space:]]+users|secrets[[:space:]]+file)[[:space:]]*=' <<< "$body"; then
+        return 0
+    fi
+    return 1
+}
+
 run_network_proxy_checks() {
     # Public listening sockets
     set_category "network"
@@ -16,13 +48,27 @@ run_network_proxy_checks() {
         check_exposed_port "$SS_OUT" 5601 "Kibana" "warn"
         check_exposed_port "$SS_OUT" 8086 "InfluxDB" "warn"
         check_exposed_port "$SS_OUT" 8500 "Consul API" "warn"
-        check_exposed_port "$SS_OUT" 3389 "RDP" "warn"
         check_exposed_port "$SS_OUT" 11434 "Ollama API" "warn"
+        check_exposed_port "$SS_OUT" 4000 "LiteLLM proxy" "warn"
+        check_exposed_port "$SS_OUT" 5678 "n8n workflow automation" "warn"
+        check_exposed_port "$SS_OUT" 8265 "Ray dashboard" "fail"
+        check_exposed_port "$SS_OUT" 7860 "Gradio/Langflow UI" "warn"
         check_exposed_port "$SS_OUT" 8888 "Jupyter notebook" "warn"
         check_exposed_port "$SS_OUT" 6333 "Qdrant HTTP API" "warn"
         check_exposed_port "$SS_OUT" 6334 "Qdrant gRPC API" "warn"
         check_exposed_port "$SS_OUT" 19530 "Milvus" "warn"
         check_exposed_port "$SS_OUT" 8188 "ComfyUI" "warn"
+        check_exposed_port "$SS_OUT" 8200 "HashiCorp Vault" "warn"
+        check_exposed_port "$SS_OUT" 4646 "Nomad API" "warn"
+        check_exposed_port "$SS_OUT" 6443 "Kubernetes API" "warn"
+        check_exposed_port "$SS_OUT" 10255 "Kubernetes kubelet read-only" "warn"
+        check_exposed_port "$SS_OUT" 2380 "etcd peer" "warn"
+        check_exposed_port "$SS_OUT" 9001 "Portainer/Supervisor/MinIO console" "warn"
+        check_exposed_port "$SS_OUT" 3000 "Grafana" "warn"
+        check_exposed_port "$SS_OUT" 5984 "CouchDB" "warn"
+        check_exposed_port "$SS_OUT" 10000 "Webmin" "warn"
+        check_exposed_port "$SS_OUT" 8006 "Proxmox VE" "warn"
+        check_exposed_port "$SS_OUT" 5000 "Docker registry" "warn"
         if grep -qE '(0\.0\.0\.0|\[::\]|\*):9090[[:space:]]' <<< "$SS_OUT"; then
             if [[ "$FW_DEFAULT_DROP" == "true" ]]; then
                 info "Prometheus listens on :9090 (default-drop host firewall active)"
@@ -67,6 +113,63 @@ run_network_proxy_checks() {
 
     if [[ ! -r /etc/resolv.conf ]] || ! grep -qE '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf 2>/dev/null; then
         warn "/etc/resolv.conf is missing or has no nameserver entries configured" "network.dns_no_nameserver" "/etc/resolv.conf" "Configure valid DNS nameservers (or verify systemd-resolved stub)" "manual" "true"
+    fi
+
+    # Common exposed service misconfigurations (FTP, SNMP, rsync, admin APIs)
+    FTP_ANON_FILES=""
+    for ff in /etc/vsftpd.conf /etc/vsftpd/vsftpd.conf /etc/proftpd/proftpd.conf; do
+        if ftp_conf_anonymous_enabled "$ff"; then
+            FTP_ANON_FILES+="${ff},"
+        fi
+    done
+    if [[ -f /etc/pure-ftpd/conf/NoAnonymous && -r /etc/pure-ftpd/conf/NoAnonymous ]]; then
+        if ! grep -qiE '^(yes|on|true|1)$' /etc/pure-ftpd/conf/NoAnonymous 2>/dev/null; then
+            FTP_ANON_FILES+="/etc/pure-ftpd/conf/NoAnonymous,"
+        fi
+    fi
+    if [[ -n "$FTP_ANON_FILES" ]]; then
+        fail "FTP server allows anonymous login: ${FTP_ANON_FILES%,}" "network.ftp.anonymous_enabled" "ftp" "Disable anonymous FTP (anonymous_enable=NO) or require authenticated TLS-only access" "manual" "true"
+    fi
+
+    SNMP_DEFAULT=""
+    for sf in /etc/snmp/snmpd.conf /etc/snmp/snmp.conf; do
+        if snmp_conf_default_community "$sf"; then
+            SNMP_DEFAULT+="${sf},"
+        fi
+    done
+    if [[ -n "$SNMP_DEFAULT" ]]; then
+        warn "SNMP daemon uses default community string (public/private): ${SNMP_DEFAULT%,}" "network.snmp.default_community" "snmpd" "Change SNMP community strings or migrate to SNMPv3 authPriv" "manual" "true"
+    fi
+
+    if rsync_conf_no_auth /etc/rsyncd.conf; then
+        warn "rsync daemon module(s) configured without auth users/secrets file" "network.rsync.no_auth" "/etc/rsyncd.conf" "Require auth users + secrets file or restrict hosts allow and bind to loopback" "manual" "true"
+    fi
+
+    if [[ -f /etc/rabbitmq/rabbitmq.conf && -r /etc/rabbitmq/rabbitmq.conf ]]; then
+        if grep -qiE '^[[:space:]]*loopback_users\.guest[[:space:]]*=[[:space:]]*false' /etc/rabbitmq/rabbitmq.conf 2>/dev/null; then
+            warn "RabbitMQ allows default guest user from remote hosts (loopback_users.guest = false)" "network.rabbitmq.guest_remote" "/etc/rabbitmq/rabbitmq.conf" "Disable remote guest access or change default guest credentials" "manual" "true"
+        fi
+    fi
+
+    if [[ -d /etc/consul.d || -f /etc/consul.hcl || -f /etc/consul.d/consul.hcl ]]; then
+        CONSUL_TXT="$(cat /etc/consul.hcl /etc/consul.d/*.hcl /etc/consul.d/*.json 2>/dev/null || true)"
+        if [[ -n "$CONSUL_TXT" ]] && ! grep -qiE 'enabled[[:space:]]*=[[:space:]]*true|"enabled"[[:space:]]*:[[:space:]]*true' <<< "$CONSUL_TXT"; then
+            warn "Consul ACLs do not appear enabled in config" "network.consul.acl_disabled" "/etc/consul.d" "Enable Consul ACLs (acl { enabled = true }) and default deny" "manual" "true"
+        fi
+    fi
+
+    if [[ -f /etc/vault.d/vault.hcl || -f /etc/vault/config.hcl ]]; then
+        VAULT_TXT="$(cat /etc/vault.d/vault.hcl /etc/vault/config.hcl 2>/dev/null || true)"
+        if grep -qiE 'tls_disable[[:space:]]*=[[:space:]]*(1|true)' <<< "$VAULT_TXT"; then
+            warn "Vault listener disables TLS (tls_disable = true)" "network.vault.tls_disabled" "/etc/vault.d/vault.hcl" "Enable TLS on Vault listeners (tls_disable = false)" "manual" "true"
+        fi
+    fi
+
+    if [[ -f /etc/etcd/etcd.conf || -f /etc/etcd/etcd.conf.yml ]]; then
+        ETCD_TXT="$(cat /etc/etcd/etcd.conf /etc/etcd/etcd.conf.yml 2>/dev/null || true)"
+        if [[ -n "$ETCD_TXT" ]] && ! grep -qiE 'client-cert-auth[[:space:]]*[:=][[:space:]]*(true|1)|--client-cert-auth' <<< "$ETCD_TXT"; then
+            warn "etcd client certificate authentication is not enabled in config" "network.etcd.no_client_cert_auth" "/etc/etcd/etcd.conf" "Enable TLS client-cert-auth on etcd peers and clients" "manual" "true"
+        fi
     fi
 
     # HAProxy
@@ -121,6 +224,21 @@ run_network_proxy_checks() {
             fi
             if grep -qiE '^[[:space:]]*stats[[:space:]]+enable\b' /etc/haproxy/haproxy.cfg && ! grep -qiE '^[[:space:]]*(stats[[:space:]]+auth|http-request[[:space:]]+auth)\b' /etc/haproxy/haproxy.cfg; then
                 warn "HAProxy stats page is enabled without authentication (unless bound exclusively to loopback/VPN)" "proxy.haproxy.stats_no_auth" "/etc/haproxy/haproxy.cfg" "Add stats auth / http-request auth or bind the stats frontend strictly to 127.0.0.1 or a unix socket" "manual" "true"
+            fi
+            # Strip comments and include /etc/haproxy/conf.d/*.cfg if present
+            HAP_CFG_BODY="$(grep -hE -v '^[[:space:]]*#' /etc/haproxy/haproxy.cfg /etc/haproxy/conf.d/*.cfg 2>/dev/null || true)"
+            if grep -qiE '^[[:space:]]*(bind|ssl-default-bind-options).*\ballow-0rtt\b' <<< "$HAP_CFG_BODY"; then
+                warn "HAProxy enables TLS 1.3 0-RTT early data (allow-0rtt; replay exposure risk)" "proxy.haproxy.tls_0rtt_enabled" "/etc/haproxy/haproxy.cfg" "Remove allow-0rtt unless endpoints are strictly idempotent and protected against replay" "manual" "true"
+            fi
+            HAP_BUFSIZE="$(grep -iE '^[[:space:]]*tune\.bufsize[[:space:]]+[0-9]+' <<< "$HAP_CFG_BODY" | tail -n 1 | awk '{print $2}' || true)"
+            if [[ "$HAP_BUFSIZE" =~ ^[0-9]+$ && "$HAP_BUFSIZE" -lt 8192 ]]; then
+                warn "HAProxy tune.bufsize (${HAP_BUFSIZE}) is tight for PQ ClientHello/large headers" "proxy.haproxy.small_bufsize" "/etc/haproxy/haproxy.cfg" "Set tune.bufsize >= 16384 (default) to accommodate larger headers and key shares" "manual" "true"
+            fi
+            if ! grep -qiE '^[[:space:]]*timeout[[:space:]]+http-request\b' <<< "$HAP_CFG_BODY" || ! grep -qiE '^[[:space:]]*timeout[[:space:]]+client\b' <<< "$HAP_CFG_BODY"; then
+                warn "HAProxy config is missing timeout http-request or timeout client (slowloris risk)" "proxy.haproxy.missing_timeouts" "/etc/haproxy/haproxy.cfg" "Configure explicit timeout http-request (e.g. 5s-10s) and timeout client" "manual" "true"
+            fi
+            if ! grep -qiE 'stick-table|conn_rate|http_req_rate|sc[0-9]_conn_cur' <<< "$HAP_CFG_BODY"; then
+                info "HAProxy config has no stick-table rate/connection limiting configured" "proxy.haproxy.no_rate_or_conn_limit" "/etc/haproxy/haproxy.cfg"
             fi
         else
             warn "/etc/haproxy/haproxy.cfg missing"
@@ -239,6 +357,27 @@ EOF
                             missing_csp)
                                 info "Nginx TLS config lacks Content-Security-Policy (CSP) header" "proxy.nginx.missing_csp" "nginx" "Add an appropriate Content-Security-Policy header tested in Report-Only mode first" "manual" "true"
                                 ;;
+                            ssl_early_data_on)
+                                warn "Nginx enables TLS 1.3 0-RTT early data (ssl_early_data on; replay exposure risk)" "proxy.nginx.tls_0rtt_enabled" "nginx" "Disable ssl_early_data unless endpoints are strictly idempotent and guarded against replay" "manual" "true"
+                                ;;
+                            long_session_ticket)
+                                warn "Nginx ssl_session_timeout exceeds 24h (long TLS resumption ticket lifetime)" "proxy.nginx.long_session_ticket" "nginx" "Keep ssl_session_timeout <= 24h and rotate session ticket keys regularly" "manual" "true"
+                                ;;
+                            small_header_buffers)
+                                warn "Nginx header buffers are tight for PQ ClientHello/headers (${_nm_detail})" "proxy.nginx.small_header_buffers" "nginx" "Ensure client_header_buffer_size >= 1k and large_client_header_buffers >= 4 8k" "manual" "true"
+                                ;;
+                            unlimited_body_size)
+                                warn "Nginx sets client_max_body_size 0 (unlimited request body size)" "proxy.nginx.unlimited_body_size" "nginx" "Set a bounded client_max_body_size appropriate for the application" "manual" "true"
+                                ;;
+                            high_slowloris_timeout)
+                                warn "Nginx sets high client header/body timeout (${_nm_detail}; slowloris risk)" "proxy.nginx.high_slowloris_timeout" "nginx" "Set client_header_timeout and client_body_timeout <= 60s" "manual" "true"
+                                ;;
+                            no_rate_limit_auth)
+                                warn "Nginx auth/admin location(s) lack limit_req rate limiting: ${_nm_detail}" "proxy.nginx.no_rate_limit_auth" "nginx" "Apply limit_req_zone / limit_req on authentication endpoints" "manual" "true"
+                                ;;
+                            no_conn_limit)
+                                info "Nginx TLS config does not use limit_conn per-IP connection limits" "proxy.nginx.no_conn_limit" "nginx"
+                                ;;
                         esac
                     done <<< "$NGINX_MISTAKES"
                 fi
@@ -276,6 +415,12 @@ EOF
                 pass "Caddy built with ${CADDY_GO} (X25519MLKEM768 enabled by default)"
             else
                 warn "Caddy built with older Go (${CADDY_GO:-unknown}); upgrade to a Go 1.24+ build for PQ TLS"
+            fi
+            if ! grep -qE '^[[:space:]]*(timeouts|read_header|read_body)\b' /etc/caddy/Caddyfile; then
+                info "Caddyfile does not configure explicit server read_header/read_body timeouts" "proxy.caddy.no_explicit_timeouts" "/etc/caddy/Caddyfile"
+            fi
+            if ! grep -qE '^[[:space:]]*request_body\b' /etc/caddy/Caddyfile; then
+                info "Caddyfile does not configure explicit request_body max_size limit" "proxy.caddy.no_body_limit" "/etc/caddy/Caddyfile"
             fi
         elif has_go_pq "${CADDY_GO:-}"; then
             pass "Caddy built with ${CADDY_GO} (X25519MLKEM768 enabled by default)"
@@ -370,6 +515,102 @@ EOF
             if [[ -n "$AP_STAT_FILES" ]]; then
                 warn "Apache server-status/server-info handler lacks Require local restriction in: $(paste -sd, - <<< "$AP_STAT_FILES" || true)" "proxy.apache.status_exposed" "$APACHE_DIR" "Restrict server-status/server-info handlers with Require local" "manual" "true"
             fi
+            AP_ACTIVE_CONF="$(grep -rhE -v '^[[:space:]]*#' "$APACHE_DIR" --include='*.conf' 2>/dev/null || true)"
+            if ! grep -qiE '^[[:space:]]*RequestReadTimeout[[:space:]]' <<< "$AP_ACTIVE_CONF"; then
+                warn "Apache config lacks RequestReadTimeout (mod_reqtimeout slowloris protection)" "proxy.apache.no_reqtimeout" "$APACHE_DIR" "Enable mod_reqtimeout and set RequestReadTimeout header/body limits" "manual" "true"
+            fi
+            AP_TIMEOUT="$(grep -iE '^[[:space:]]*Timeout[[:space:]]+[0-9]+' <<< "$AP_ACTIVE_CONF" | tail -n 1 | awk '{print $2}' || true)"
+            if [[ "$AP_TIMEOUT" =~ ^[0-9]+$ && "$AP_TIMEOUT" -gt 60 ]]; then
+                warn "Apache Timeout is high (${AP_TIMEOUT}s; slowloris risk)" "proxy.apache.high_timeout" "$APACHE_DIR" "Lower Apache Timeout to <= 60s" "manual" "true"
+            fi
+            if grep -qiE '^[[:space:]]*LimitRequestBody[[:space:]]+0([[:space:]]|$)' <<< "$AP_ACTIVE_CONF"; then
+                warn "Apache sets LimitRequestBody 0 (unlimited request body size)" "proxy.apache.unlimited_body" "$APACHE_DIR" "Set a bounded LimitRequestBody size" "manual" "true"
+            fi
+            if grep -qiE '^[[:space:]]*SSLSessionTickets[[:space:]]+on\b' <<< "$AP_ACTIVE_CONF"; then
+                info "Apache enables SSLSessionTickets on (ensure regular ticket key rotation or disable for PFS)" "proxy.apache.session_tickets_on" "$APACHE_DIR"
+            fi
+        fi
+    fi
+
+    # Envoy proxy (BoringSSL TLS stack)
+    if command -v envoy >/dev/null 2>&1 || [[ -f /etc/envoy/envoy.yaml ]]; then
+        ENVOY_VER="$(envoy --version 2>/dev/null | head -n 1 || echo unknown)"
+        info "Envoy: ${ENVOY_VER} (TLS: BoringSSL; Envoy 1.33+ supports X25519MLKEM768)"
+        if svc_is_active envoy; then
+            pass "envoy service is active"
+        fi
+        for _evf in /etc/envoy/*.yaml /etc/envoy/*.yml; do
+            [[ -f "$_evf" && -r "$_evf" ]] || continue
+            _ev_body="$(grep -vE '^[[:space:]]*#' "$_evf" 2>/dev/null || true)"
+            if grep -qE '^[[:space:]]*admin:' <<< "$_ev_body"; then
+                _ev_admin_block="$(awk '/^[[:space:]]*admin:/{in_a=1; next} in_a && /^[A-Za-z0-9_]+:/{in_a=0} in_a{print}' <<< "$_ev_body" || true)"
+                if grep -qE 'address:[[:space:]]*["'\'']?(0\.0\.0\.0|::)["'\'']?' <<< "$_ev_admin_block"; then
+                    fail "Envoy admin interface appears bound to wildcard address in ${_evf}" "proxy.envoy.admin_exposed" "$_evf" "Bind Envoy admin address strictly to 127.0.0.1 or a unix socket" "manual" "true"
+                fi
+            fi
+            if grep -qiE 'tls_minimum_protocol_version:[[:space:]]*TLSv1_[01]\b' <<< "$_ev_body"; then
+                fail "Envoy enables deprecated TLSv1.0/TLSv1.1 in ${_evf}" "proxy.envoy.legacy_tls" "$_evf" "Set tls_minimum_protocol_version to TLSv1_3 (or TLSv1_2 minimum)" "manual" "true"
+            elif grep -qiE 'tls_minimum_protocol_version:[[:space:]]*TLSv1_3\b' <<< "$_ev_body"; then
+                pass "Envoy enforces TLSv1_3 minimum in ${_evf}" "proxy.envoy.tls13_min" "$_evf"
+            fi
+            if grep -qiE 'ecdh_curves:' <<< "$_ev_body" && ! grep -qi 'X25519MLKEM768' <<< "$_ev_body"; then
+                warn "Envoy sets custom ecdh_curves without X25519MLKEM768 in ${_evf}" "proxy.envoy.curves_omit_pq" "$_evf" "Include X25519MLKEM768 in ecdh_curves on Envoy 1.33+" "manual" "true"
+            fi
+        done
+    fi
+
+    # lighttpd
+    if command -v lighttpd >/dev/null 2>&1 || [[ -f /etc/lighttpd/lighttpd.conf ]]; then
+        LT_VER="$(lighttpd -v 2>/dev/null | head -n 1 || echo unknown)"
+        info "lighttpd: ${LT_VER}"
+        if [[ "$IS_ROOT" == "true" && -f /etc/lighttpd/lighttpd.conf ]] && command -v lighttpd >/dev/null 2>&1; then
+            if lighttpd -tt -f /etc/lighttpd/lighttpd.conf >/dev/null 2>&1; then
+                pass "lighttpd config syntax check passed"
+            else
+                fail "lighttpd config syntax check failed"
+            fi
+        fi
+        LT_BODY=""
+        for _ltf in /etc/lighttpd/lighttpd.conf /etc/lighttpd/conf-enabled/*.conf; do
+            [[ -f "$_ltf" && -r "$_ltf" ]] && LT_BODY+="$(grep -vE '^[[:space:]]*#' "$_ltf" 2>/dev/null || true)"$'\n'
+        done
+        if [[ -n "$LT_BODY" ]]; then
+            LT_TLS_MOD="$(grep -oE 'mod_(openssl|gnutls|wolfssl|mbedtls)' <<< "$LT_BODY" | sort -u | paste -sd, - || true)"
+            [[ -n "$LT_TLS_MOD" ]] && info "lighttpd TLS module(s): ${LT_TLS_MOD}" "proxy.lighttpd.tls_module" "lighttpd"
+            if grep -qiE 'dir-listing\.activate[[:space:]]*=[[:space:]]*"enable"' <<< "$LT_BODY"; then
+                warn "lighttpd enables directory listing (dir-listing.activate = enable)" "proxy.lighttpd.dir_listing" "lighttpd" "Set dir-listing.activate = \"disable\"" "manual" "true"
+            fi
+            if grep -qiE '"MinProtocol"[[:space:]]*=>[[:space:]]*"TLSv1(\.1)?"' <<< "$LT_BODY"; then
+                fail "lighttpd enables deprecated TLS 1.0/1.1" "proxy.lighttpd.legacy_tls" "lighttpd" "Set MinProtocol => TLSv1.3 (or TLSv1.2 minimum)" "manual" "true"
+            fi
+            if [[ "$HAS_OSSL_PQ" == "true" ]] && grep -qiE '"(Groups|Curves)"' <<< "$LT_BODY" && ! grep -qi 'X25519MLKEM768' <<< "$LT_BODY"; then
+                warn "lighttpd sets custom Groups/Curves without X25519MLKEM768" "proxy.lighttpd.curves_omit_pq" "lighttpd" "Include X25519MLKEM768 in ssl-conf-cmd Groups" "manual" "true"
+            fi
+        fi
+    fi
+
+    # OpenResty / Angie / Squid
+    for _ng_alt in openresty angie; do
+        if command -v "$_ng_alt" >/dev/null 2>&1; then
+            _na_v="$("$_ng_alt" -V 2>&1 || true)"
+            _na_ver="$(head -n 1 <<< "$_na_v" || echo unknown)"
+            _na_ossl="$(grep -oE 'OpenSSL [0-9.]+' <<< "$_na_v" | head -n 1 || echo "$OPENSSL_VER")"
+            info "${_ng_alt}: ${_na_ver} (TLS: ${_na_ossl:-unknown})" "proxy.${_ng_alt}.detected" "$_ng_alt"
+            _na_dump="$("$_ng_alt" -T 2>/dev/null || true)"
+            if [[ -n "$_na_dump" ]]; then
+                _na_protos="$(grep -E '^[[:space:]]*ssl_protocols[[:space:]]' <<< "$_na_dump" || true)"
+                if grep -qE '\bTLSv1(\.1)?\b' <<< "$_na_protos"; then
+                    fail "${_ng_alt} enables deprecated TLSv1 or TLSv1.1" "proxy.${_ng_alt}.legacy_tls" "$_ng_alt"
+                fi
+            fi
+        fi
+    done
+    if command -v squid >/dev/null 2>&1 && [[ -r /etc/squid/squid.conf ]]; then
+        SQ_VER="$(squid -v 2>/dev/null | head -n 1 || echo unknown)"
+        info "Squid: ${SQ_VER}" "proxy.squid.detected" "squid"
+        SQ_BODY="$(grep -vE '^[[:space:]]*(#|$)' /etc/squid/squid.conf 2>/dev/null || true)"
+        if grep -qiE 'NO_TLSv1_2|NO_TLSv1_3|ssl-bump.*TLSv1(\.1)?\b|min-version=1\.[01]' <<< "$SQ_BODY"; then
+            warn "Squid TLS config may allow legacy TLS or block TLS 1.3" "proxy.squid.tls_policy" "/etc/squid/squid.conf" "Enforce TLS 1.2/1.3 minimum in Squid tls-outgoing-options/https_port" "manual" "true"
         fi
     fi
 

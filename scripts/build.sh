@@ -61,6 +61,8 @@ PY_MODULES=(
     "audit_fim_log_check.py"
     "backup_rollback_check.py"
     "net_probes.py"
+    "crypto_cbom_check.py"
+    "host_security_check.py"
     "upstream_check.py"
     "report.py"
 )

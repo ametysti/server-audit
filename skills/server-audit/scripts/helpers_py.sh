@@ -209,7 +209,7 @@ run_upstream_audit() {
 
 run_net_probes() {
     [[ "$HAS_PYTHON3" == "true" ]] || return 0
-    if [[ "${#PROBE_HTTP_URLS[@]}" -eq 0 && "${#PROBE_DNS_DOMAINS[@]}" -eq 0 ]]; then
+    if [[ "${#PROBE_HTTP_URLS[@]}" -eq 0 && "${#PROBE_DNS_DOMAINS[@]}" -eq 0 && "$PROBE_TLS_LOCAL" != "true" && "$PROBE_METADATA" != "true" ]]; then
         return 0
     fi
     local http_joined="" dns_joined=""
@@ -221,10 +221,15 @@ run_net_probes() {
     fi
     local rc=0
     local out=""
-    out="$(SA_PROBE_HTTP_URLS="$http_joined" SA_PROBE_DNS_DOMAINS="$dns_joined" run_py_module_timeout 45 net_probes.py 2>/dev/null)" || rc=$?
+    out="$(printf '%s' "$INVENTORY_JSON" | SA_PROBE_HTTP_URLS="$http_joined" \
+        SA_PROBE_DNS_DOMAINS="$dns_joined" \
+        SA_PROBE_TLS_LOCAL="$PROBE_TLS_LOCAL" \
+        SA_PROBE_METADATA="$PROBE_METADATA" \
+        SA_HAS_OSSL_PQ="$HAS_OSSL_PQ" \
+        run_py_module_timeout 60 net_probes.py 2>/dev/null)" || rc=$?
     if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
-        NET_PROBE_RESULT_JSON='{"findings":[],"partial_coverage":[{"area":"http_tls_dns","reason":"timeout","detail":"net_probes.py timed out after 45s"}],"coverage":{"http_tls_dns":"partial"},"meta":{}}'
-        record_partial "http_tls_dns" "timeout" "net_probes.py timed out after 45s"
+        NET_PROBE_RESULT_JSON='{"findings":[],"partial_coverage":[{"area":"http_tls_dns","reason":"timeout","detail":"net_probes.py timed out after 60s"}],"coverage":{"http_tls_dns":"partial"},"meta":{}}'
+        record_partial "http_tls_dns" "timeout" "net_probes.py timed out after 60s"
         return 0
     fi
     if [[ "$rc" -ne 0 || -z "$out" ]]; then
@@ -233,4 +238,54 @@ run_net_probes() {
         return 0
     fi
     NET_PROBE_RESULT_JSON="$out"
+}
+
+run_crypto_cbom_check() {
+    [[ "$HAS_PYTHON3" == "true" ]] || return 0
+    local rc=0
+    local out=""
+    out="$({
+        printf '@@SA_CBOM_INV@@\n%s\n' "$INVENTORY_JSON"
+        printf '@@SA_CBOM_PROBES@@\n%s\n' "$NET_PROBE_RESULT_JSON"
+    } | SA_IS_ROOT="$IS_ROOT" \
+        SA_OSSL_VER="$OPENSSL_VER" \
+        SA_HAS_OSSL_PQ="$HAS_OSSL_PQ" \
+        SA_WG_SUMMARY="${SA_WG_SUMMARY:-}" \
+        SA_SSH_META="${SA_SSH_META:-}" \
+        SA_PROXY_META="${SA_PROXY_META:-}" \
+        SA_TAILSCALE_VER="${TS_CHECK_VER:-}" \
+        SA_TAILSCALE_ACTIVE="${TS_ACTIVE:-false}" \
+        SA_TAILSCALE_PQ_PEERS="${TS_PQ_PEERS:-0}" \
+        SA_TAILSCALE_CL_PEERS="${TS_CLASSICAL_PEERS:-0}" \
+        SA_TAILSCALE_ACTIVE_PEERS="${TS_ACTIVE_PEERS:-0}" \
+        run_py_module_timeout 45 crypto_cbom_check.py 2>/dev/null)" || rc=$?
+    if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+        CRYPTO_CBOM_RESULT_JSON='{"findings":[],"partial_coverage":[{"area":"cbom","reason":"timeout","detail":"crypto_cbom_check.py timed out after 45s"}],"coverage":{"cbom":"partial"},"meta":{"cbom_entries":[],"cbom_summary":{}}}'
+        record_partial "cbom" "timeout" "crypto_cbom_check.py timed out after 45s"
+        return 0
+    fi
+    if [[ "$rc" -ne 0 || -z "$out" ]]; then
+        CRYPTO_CBOM_RESULT_JSON='{}'
+        record_partial "cbom" "engine_error" "crypto_cbom_check.py exited with code $rc"
+        return 0
+    fi
+    CRYPTO_CBOM_RESULT_JSON="$out"
+}
+
+run_host_security_check() {
+    [[ "$HAS_PYTHON3" == "true" ]] || return 0
+    local rc=0
+    local out=""
+    out="$(SA_IS_ROOT="$IS_ROOT" run_py_module_timeout 45 host_security_check.py 2>/dev/null)" || rc=$?
+    if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+        HOST_SEC_RESULT_JSON='{"findings":[],"partial_coverage":[{"area":"host_security","reason":"timeout","detail":"host_security_check.py timed out after 45s"}],"coverage":{"host_security":"partial"},"meta":{}}'
+        record_partial "host_security" "timeout" "host_security_check.py timed out after 45s"
+        return 0
+    fi
+    if [[ "$rc" -ne 0 || -z "$out" ]]; then
+        HOST_SEC_RESULT_JSON='{}'
+        record_partial "host_security" "engine_error" "host_security_check.py exited with code $rc"
+        return 0
+    fi
+    HOST_SEC_RESULT_JSON="$out"
 }

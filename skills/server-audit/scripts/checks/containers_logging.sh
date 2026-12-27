@@ -65,6 +65,33 @@ run_containers_logging_checks() {
         if [[ "$DK_LOGROT_OK" != "true" ]]; then
             warn "Docker daemon has no json-file log rotation (max-size) configured in /etc/docker/daemon.json; runaway container logs can fill disk" "containers.docker.no_log_rotation" "/etc/docker/daemon.json" "Configure log-opts max-size and max-file (or switch log-driver to local/journald) in /etc/docker/daemon.json" "manual" "true"
         fi
+        DK_NNP_OK="false"
+        DK_USERNS_OK="false"
+        if [[ -f /etc/docker/daemon.json && -r /etc/docker/daemon.json ]]; then
+            if [[ "$HAS_PYTHON3" == "true" ]]; then
+                DK_HARDEN_RES="$(python3 -c '
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+except Exception:
+    print("false\tfalse")
+    sys.exit(0)
+nnp = cfg.get("no-new-privileges") is True
+userns = bool(str(cfg.get("userns-remap") or "").strip())
+print(("true" if nnp else "false") + "\t" + ("true" if userns else "false"))
+' /etc/docker/daemon.json 2>/dev/null || printf 'false\tfalse')"
+                IFS=$'\t' read -r DK_NNP_OK DK_USERNS_OK <<< "$DK_HARDEN_RES"
+            else
+                grep -qE '"no-new-privileges"[[:space:]]*:[[:space:]]*true' /etc/docker/daemon.json 2>/dev/null && DK_NNP_OK="true"
+                grep -qE '"userns-remap"[[:space:]]*:[[:space:]]*"[^"]+"' /etc/docker/daemon.json 2>/dev/null && DK_USERNS_OK="true"
+            fi
+        fi
+        if [[ "$DK_NNP_OK" != "true" ]]; then
+            info "Docker daemon does not set no-new-privileges: true in /etc/docker/daemon.json" "containers.docker.no_new_privileges_unset" "/etc/docker/daemon.json"
+        fi
+        if [[ "$DK_USERNS_OK" != "true" ]]; then
+            info "Docker daemon does not set userns-remap in /etc/docker/daemon.json (containers share host UID namespace unless rootless)" "containers.docker.no_userns_remap" "/etc/docker/daemon.json"
+        fi
     fi
 
     if command -v podman >/dev/null 2>&1; then
@@ -89,20 +116,48 @@ run_containers_logging_checks() {
     # Prometheus node_exporter
     set_category "monitoring"
     NODE_EXP_VER=""
-    if [[ -x /usr/local/bin/node_exporter ]]; then
-        NODE_EXP_LINE="$(/usr/local/bin/node_exporter --version 2>&1 | head -n 1 || true)"
-        NODE_EXP_VER="$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<< "$NODE_EXP_LINE" | head -n 1 || true)"
-        info "node_exporter: ${NODE_EXP_VER:-unknown}"
-        if systemctl is-active --quiet node_exporter 2>/dev/null; then
-            pass "node_exporter service is active"
-        else
-            warn "node_exporter service is not active"
+    NODE_EXP_BIN=""
+    for _ne_cand in /usr/local/bin/node_exporter /usr/bin/prometheus-node-exporter /usr/bin/node_exporter; do
+        if [[ -x "$_ne_cand" ]]; then
+            NODE_EXP_BIN="$_ne_cand"
+            break
         fi
-        NE_UNIT="/etc/systemd/system/node_exporter.service"
-        if [[ -f "$NE_UNIT" ]] && grep -q '^DynamicUser=true' "$NE_UNIT" && grep -q '^ProtectSystem=strict' "$NE_UNIT"; then
-            pass "node_exporter systemd sandboxing enabled"
-        else
-            warn "node_exporter unit missing DynamicUser=true or ProtectSystem=strict"
+    done
+    if [[ -z "$NODE_EXP_BIN" ]]; then
+        NODE_EXP_BIN="$(command -v node_exporter 2>/dev/null || command -v prometheus-node-exporter 2>/dev/null || true)"
+    fi
+    if [[ -n "$NODE_EXP_BIN" && -x "$NODE_EXP_BIN" ]]; then
+        NODE_EXP_LINE="$("$NODE_EXP_BIN" --version 2>&1 | head -n 1 || true)"
+        NODE_EXP_VER="$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<< "$NODE_EXP_LINE" | head -n 1 || true)"
+        info "node_exporter: ${NODE_EXP_VER:-unknown} (${NODE_EXP_BIN})"
+        NE_SVC=""
+        for _ne_svc_cand in node_exporter prometheus-node-exporter; do
+            if [[ -f "/etc/systemd/system/${_ne_svc_cand}.service" || -f "/usr/lib/systemd/system/${_ne_svc_cand}.service" || -f "/lib/systemd/system/${_ne_svc_cand}.service" ]]; then
+                NE_SVC="$_ne_svc_cand"
+                break
+            fi
+        done
+        if [[ -n "$NE_SVC" ]]; then
+            if systemctl is-active --quiet "$NE_SVC" 2>/dev/null; then
+                pass "${NE_SVC} service is active"
+            else
+                warn "${NE_SVC} service is not active"
+            fi
+            NE_UNIT=""
+            for _ne_u in "/etc/systemd/system/${NE_SVC}.service" "/usr/lib/systemd/system/${NE_SVC}.service" "/lib/systemd/system/${NE_SVC}.service"; do
+                if [[ -f "$_ne_u" ]]; then
+                    NE_UNIT="$_ne_u"
+                    break
+                fi
+            done
+            if [[ -n "$NE_UNIT" ]]; then
+                NE_UNIT_TXT="$(cat "$NE_UNIT" "/etc/systemd/system/${NE_SVC}.service.d"/*.conf 2>/dev/null || true)"
+                if grep -qE '^DynamicUser=true' <<< "$NE_UNIT_TXT" && grep -qE '^ProtectSystem=strict' <<< "$NE_UNIT_TXT"; then
+                    pass "${NE_SVC} systemd sandboxing enabled"
+                else
+                    warn "${NE_SVC} unit missing DynamicUser=true or ProtectSystem=strict"
+                fi
+            fi
         fi
     fi
 
@@ -124,16 +179,6 @@ run_containers_logging_checks() {
             warn "dnf-automatic timer not enabled"
         fi
     fi
-
-    for timer in cdn-whitelist.timer unattended-reboot.timer bark-monitor.timer; do
-        if [[ -f "/etc/systemd/system/$timer" ]]; then
-            if systemctl is-enabled --quiet "$timer" 2>/dev/null; then
-                pass "$timer enabled"
-            else
-                warn "$timer present but not enabled"
-            fi
-        fi
-    done
 
     # Logging, auditd, FIM, time sync, and backup readiness
     set_category "logging_readiness"

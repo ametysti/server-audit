@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -435,14 +436,22 @@ def check_fim(root, mock_cmds, is_root, add_finding, add_partial):
             age_days = max(0, int((time.time() - st.st_mtime) // 86400))
             meta["baseline_age_days"] = age_days
             mode = stat.S_IMODE(st.st_mode)
-            if (root == "/" and st.st_uid != 0) or (mode & 0o027) != 0:
+            owner_ok = (root != "/" or st.st_uid == 0)
+            if not owner_ok and st.st_uid < 1000:
+                try:
+                    owner_name = pwd.getpwuid(st.st_uid).pw_name
+                    if owner_name in ("_aide", "aide", "ossec", "wazuh"):
+                        owner_ok = True
+                except KeyError:
+                    pass
+            if (not owner_ok) or (mode & 0o027) != 0:
                 add_finding(
                     "FAIL" if (mode & 0o002) != 0 else "WARN",
                     "fim.baseline_weak_perms",
                     rel,
                     f"FIM baseline {rel} has overly permissive mode ({oct(mode)}) or non-root owner; ordinary users could read or tamper with baseline",
                     evidence=f"mode={oct(mode)}",
-                    recommendation="Restrict baseline ownership to root:root and mode 0600 (or store off-host/read-only)",
+                    recommendation="Restrict baseline ownership to root or dedicated FIM system user (_aide/aide/wazuh) and mode 0600 (or store off-host/read-only)",
                 )
             if age_days > 90:
                 add_finding(

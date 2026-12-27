@@ -24,11 +24,14 @@ finalize_report() {
         printf '@@SA_BOUNDARY_9e8f1c2d:UPSTREAM@@\n%s\n' "$UPSTREAM_RESULT_JSON"
         printf '@@SA_BOUNDARY_9e8f1c2d:NET_PROBES@@\n%s\n' "$NET_PROBE_RESULT_JSON"
         printf '@@SA_BOUNDARY_9e8f1c2d:PROVIDER_BOUNDARY@@\n%s\n' "$PROVIDER_BOUNDARY_JSON"
+        printf '@@SA_BOUNDARY_9e8f1c2d:CRYPTO_CBOM@@\n%s\n' "$CRYPTO_CBOM_RESULT_JSON"
+        printf '@@SA_BOUNDARY_9e8f1c2d:HOST_SEC@@\n%s\n' "$HOST_SEC_RESULT_JSON"
     } | SA_SCHEMA_VERSION="$AUDIT_SCHEMA_VERSION" \
         SA_STARTED_AT="$AUDIT_STARTED_AT" \
         SA_FORMAT="$OUTPUT_FORMAT" \
         SA_JSON_OUT="$JSON_OUT" \
         SA_MD_OUT="$MARKDOWN_OUT" \
+        SA_CBOM_OUT="$CBOM_OUT" \
         SA_STATE_FILE="$STATE_FILE" \
         SA_COMPARE_STATE="$COMPARE_STATE" \
         SA_EXCEPTIONS="$EXCEPTIONS_FILE" \
@@ -43,6 +46,8 @@ finalize_report() {
         SA_PROBE_ORIGIN="$PROBE_ORIGIN" \
         SA_PROBE_HTTP_COUNT="${#PROBE_HTTP_URLS[@]}" \
         SA_PROBE_DNS_COUNT="${#PROBE_DNS_DOMAINS[@]}" \
+        SA_PROBE_TLS_LOCAL="$PROBE_TLS_LOCAL" \
+        SA_PROBE_METADATA="$PROBE_METADATA" \
         SA_BACKUP_EVIDENCE="$BACKUP_EVIDENCE_FILE" \
         SA_VERIFY_BACKUP_ARCHIVE="$VERIFY_BACKUP_ARCHIVE" \
         SA_IS_ROOT="$IS_ROOT" \
@@ -85,7 +90,9 @@ run_audit_main() {
         run_network_proxy_checks
         run_apps_checks
         run_containers_logging_checks
+        run_host_security_check
         run_net_probes
+        run_crypto_cbom_check
     fi
 
     finalize_report

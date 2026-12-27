@@ -20,9 +20,12 @@ FW_CDN_RESTRICTED = os.environ.get("SA_FW_CDN_RESTRICTED", "false") == "true"
 HAS_TAILSCALE = os.environ.get("SA_HAS_TAILSCALE", "false") == "true"
 HAS_VPN = os.environ.get("SA_HAS_VPN", "false") == "true"
 DB_BROKER_PORTS = {3306, 5432, 6379, 27017, 8123, 9000, 9200, 11211, 2379, 5672, 15672, 4222}
-AI_AGENT_PORTS = {11434, 6333, 6334, 19530, 8188, 8888}
+AI_AGENT_PORTS = {11434, 6333, 6334, 19530, 8188, 8888, 4000, 5678, 8265, 7860}
 RUNTIME_SOCKET_SUFFIXES = ("/docker.sock", "/podman.sock", "/containerd.sock")
 SENSITIVE_HOST_MOUNTS = {"/", "/etc", "/root", "/proc", "/sys", "/var/lib/docker", "/var/lib/containers", "/boot", "/usr"}
+DANGEROUS_DEVICE_PREFIXES = ("/dev/mem", "/dev/kmem", "/dev/port", "/dev/sd", "/dev/vd", "/dev/nvme")
+ELEVATED_DEVICES = {"/dev/kvm", "/dev/net/tun", "/dev/fuse"}
+GPU_DEVICE_PREFIXES = ("/dev/nvidia", "/dev/dri")
 CRITICAL_CAPS = {"ALL", "SYS_MODULE"}
 WARN_CAPS = {"SYS_ADMIN", "SYS_PTRACE", "DAC_READ_SEARCH", "SYS_RAWIO"}
 
@@ -144,7 +147,7 @@ for _cat, _words in [
     ("container_runtime", ("dockerd", "containerd", "podman", "cri-o", "crio", "runc", "kubelet")),
     ("monitoring_logging", ("prometheus", "node_exporter", "grafana", "loki", "promtail", "alloy", "telegraf", "collectd", "zabbix", "fluent", "rsyslog", "syslog", "journald", "auditd", "vector", "datadog", "netdata", "otel", "exporter", "uptime", "alertmanager")),
     ("backup_agent", ("restic", "borg", "rclone", "kopia", "duplicity", "bacula", "barman", "wal-g", "velero", "backup")),
-    ("ai_ml_service", ("ollama", "vllm", "litellm", "open-webui", "openwebui", "comfyui", "jupyter", "qdrant", "milvus", "chromadb", "weaviate", "llama-server", "llamacpp", "text-generation", "mcp")),
+    ("ai_ml_service", ("ollama", "vllm", "litellm", "open-webui", "openwebui", "comfyui", "jupyter", "qdrant", "milvus", "chromadb", "weaviate", "llama-server", "llamacpp", "text-generation", "mcp", "n8n", "ray", "langflow", "flowise", "mlflow", "tritonserver", "gradio", "openclaw", "mcp-server", "fastmcp", "modelcontextprotocol")),
 ]:
     _alts = []
     for _w in _words:
@@ -165,7 +168,7 @@ CATEGORY_KEYWORDS = {
         ("container_runtime", ("dockerd", "containerd", "podman", "cri-o", "crio", "runc", "kubelet")),
         ("monitoring_logging", ("prometheus", "node_exporter", "grafana", "loki", "promtail", "alloy", "telegraf", "collectd", "zabbix", "fluent", "rsyslog", "syslog", "journald", "auditd", "vector", "datadog", "netdata", "otel", "exporter", "uptime", "alertmanager")),
         ("backup_agent", ("restic", "borg", "rclone", "kopia", "duplicity", "bacula", "barman", "wal-g", "velero", "backup")),
-        ("ai_ml_service", ("ollama", "vllm", "litellm", "open-webui", "openwebui", "comfyui", "jupyter", "qdrant", "milvus", "chromadb", "weaviate", "llama-server", "llamacpp", "text-generation", "mcp")),
+        ("ai_ml_service", ("ollama", "vllm", "litellm", "open-webui", "openwebui", "comfyui", "jupyter", "qdrant", "milvus", "chromadb", "weaviate", "llama-server", "llamacpp", "text-generation", "mcp", "n8n", "ray", "langflow", "flowise", "mlflow", "tritonserver", "gradio", "openclaw", "mcp-server", "fastmcp", "modelcontextprotocol")),
     ]
 }
 
@@ -309,7 +312,7 @@ else:
     add_partial("discovery", "missing_tool", "ss not installed; listeners omitted from inventory")
 
 # 2. Systemd system and user units
-SYSTEMD_PROPS = "Id,Description,LoadState,ActiveState,SubState,UnitFileState,FragmentPath,SourcePath,DropInPaths,ExecStart,User,Group,WorkingDirectory,EnvironmentFiles,Restart,NRestarts,MainPID,CapabilityBoundingSet,AmbientCapabilities,NoNewPrivileges,ProtectSystem,ProtectHome,PrivateTmp,PrivateDevices,DynamicUser,MemoryMax,CPUQuotaPerSecUSec,StandardOutput,StandardError"
+SYSTEMD_PROPS = "Id,Description,LoadState,ActiveState,SubState,UnitFileState,FragmentPath,SourcePath,DropInPaths,ExecStart,User,Group,WorkingDirectory,EnvironmentFiles,Restart,NRestarts,MainPID,CapabilityBoundingSet,AmbientCapabilities,NoNewPrivileges,ProtectSystem,ProtectHome,PrivateTmp,PrivateDevices,DynamicUser,MemoryMax,CPUQuotaPerSecUSec,StandardOutput,StandardError,ProtectKernelTunables,ProtectKernelModules,ProtectKernelLogs,ProtectControlGroups,PrivateUsers,RestrictAddressFamilies,SystemCallFilter,IPAddressDeny,TasksMax,ProtectClock,ProtectHostname,LockPersonality,RestrictNamespaces,RestrictSUIDSGID"
 
 def parse_env_files(raw):
     if not raw:
@@ -422,6 +425,20 @@ def collect_systemd_units(scope="system", run_prefix=None, env=None, cwd=None):
                 "cpu_quota": props.get("CPUQuotaPerSecUSec", "") or "unknown",
                 "stdout": props.get("StandardOutput", "") or "journal",
                 "stderr": props.get("StandardError", "") or "journal",
+                "protect_kernel_tunables": props.get("ProtectKernelTunables", "") or "unknown",
+                "protect_kernel_modules": props.get("ProtectKernelModules", "") or "unknown",
+                "protect_kernel_logs": props.get("ProtectKernelLogs", "") or "unknown",
+                "protect_control_groups": props.get("ProtectControlGroups", "") or "unknown",
+                "private_users": props.get("PrivateUsers", "") or "unknown",
+                "restrict_address_families": props.get("RestrictAddressFamilies", "") or "",
+                "system_call_filter": props.get("SystemCallFilter", "") or "",
+                "ip_address_deny": props.get("IPAddressDeny", "") or "",
+                "tasks_max": props.get("TasksMax", "") or "unknown",
+                "protect_clock": props.get("ProtectClock", "") or "unknown",
+                "protect_hostname": props.get("ProtectHostname", "") or "unknown",
+                "lock_personality": props.get("LockPersonality", "") or "unknown",
+                "restrict_namespaces": props.get("RestrictNamespaces", "") or "",
+                "restrict_suid_sgid": props.get("RestrictSUIDSGID", "") or "unknown",
             })
     return units
 
@@ -599,6 +616,9 @@ def collect_containers(runtime, owner_label, run_prefix=None, env=None, cwd=None
             "cap_add": list(hc.get("CapAdd") or []),
             "cap_drop": list(hc.get("CapDrop") or []),
             "security_opt": list(hc.get("SecurityOpt") or []),
+            "devices": [str(d.get("PathOnHost")) for d in (hc.get("Devices") or []) if isinstance(d, dict) and d.get("PathOnHost")],
+            "has_gpu_request": bool(hc.get("DeviceRequests")),
+            "readonly_rootfs": bool(hc.get("ReadonlyRootfs", False)),
             "mounts": mounts,
             "network_mode": str(hc.get("NetworkMode") or "unknown"),
             "pid_mode": str(hc.get("PidMode") or ""),
@@ -919,12 +939,6 @@ def resolve_packages(paths):
             m = re.match(r"^(\S+)\s+is owned by\s+(\S+)-([0-9][^-]*-r[0-9]+)$", line.strip())
             if m:
                 pkg_owner_map[m.group(1)] = {"package": m.group(2), "version": m.group(3), "manager": "apk"}
-    elif shutil.which("pacman"):
-        for fpath in plist[:40]:
-            rc, out, _ = run_cmd(["pacman", "-Qo", fpath], timeout=5)
-            m = re.search(r"is owned by\s+(\S+)\s+(\S+)", out)
-            if rc == 0 and m:
-                pkg_owner_map[fpath] = {"package": m.group(1), "version": m.group(2), "manager": "pacman"}
 
 resolve_packages(exec_candidates | unit_frag_candidates)
 
@@ -1149,6 +1163,7 @@ def infer_update_mechanism(inst_src, ct=None, pkg=None):
 # 10a. Container services
 no_mem_limit_names = []
 unpinned_tag_names = []
+no_nnp_names = []
 for c in containers:
     u = None
     if c["owning_unit"]:
@@ -1382,6 +1397,34 @@ for c in containers:
                         risk="Sharing host PID/IPC namespaces weakens isolation and exposes host processes or IPC",
                         recommendation="Remove host PID/IPC namespace sharing unless required",
                         fixability="manual", approval_required=True)
+        devs = list(c.get("devices") or [])
+        dang_devs = sorted({d for d in devs if d.startswith(DANGEROUS_DEVICE_PREFIXES)})
+        elev_devs = sorted({d for d in devs if d in ELEVATED_DEVICES})
+        gpu_devs = sorted({d for d in devs if d.startswith(GPU_DEVICE_PREFIXES)})
+        if dang_devs:
+            add_finding("FAIL", f"containers.dangerous_device_mount.{slugify(c['name'])}", "containers", sid,
+                        f"Container ({c['runtime']}/{c['runtime_owner']}) {c['name']} exposes dangerous host device(s): {','.join(dang_devs)}",
+                        evidence="devices=" + ",".join(dang_devs),
+                        risk="Direct host memory or raw block device access allows trivial container escape",
+                        recommendation="Remove raw memory/disk device mappings from the container",
+                        fixability="manual", approval_required=True)
+        if elev_devs:
+            add_finding("WARN", f"containers.elevated_device_mount.{slugify(c['name'])}", "containers", sid,
+                        f"Container ({c['runtime']}/{c['runtime_owner']}) {c['name']} exposes elevated host device(s): {','.join(elev_devs)}",
+                        evidence="devices=" + ",".join(elev_devs),
+                        risk="Host virtualization, tunnel, or FUSE devices expand container escape surface",
+                        recommendation="Verify host device access is strictly necessary and isolated",
+                        fixability="manual", approval_required=True)
+        if c.get("has_gpu_request") or gpu_devs:
+            gpu_ev = ",".join(gpu_devs) if gpu_devs else "DeviceRequests"
+            add_finding("INFO", f"containers.gpu_passthrough.{slugify(c['name'])}", "containers", sid,
+                        f"Container ({c['runtime']}/{c['runtime_owner']}) {c['name']} uses GPU/accelerator passthrough ({gpu_ev})",
+                        evidence=gpu_ev,
+                        risk="GPU runtimes (e.g. NVIDIA Container Toolkit) have had container escape CVEs; keep host runtime patched",
+                        recommendation="Keep container GPU toolkit updated and avoid running untrusted workloads with GPU passthrough",
+                        fixability="manual", approval_required=False)
+        if not any(re.search(r"no-new-privileges[=:]true", str(opt), re.I) for opt in c["security_opt"]):
+            no_nnp_names.append(c["name"])
     for p in c["ports"]:
         if p["bind_class"] == "wildcard" and p["host_port"] in DB_BROKER_PORTS:
             add_finding("WARN", f"containers.wildcard_db_port.{slugify(c['name'])}.{p['host_port']}", "containers", sid,
@@ -1401,6 +1444,12 @@ for c in containers:
                     evidence="; ".join(evidence[:5]),
                     recommendation="Bind to loopback or VPN overlay and enforce authentication and rate limiting",
                     fixability="manual", approval_required=True)
+        if str(c.get("user") or "").strip() in ("", "root", "0", "root (default)"):
+            add_finding("WARN", f"discovery.exposed_root_ai_service.{slugify(c['name'])}", "discovery", sid,
+                        f"Publicly exposed AI/ML container service runs as root: {c['name']} ({c['image']})",
+                        evidence=f"user={c.get('user') or 'root'}",
+                        recommendation="Run AI/ML/MCP containers as a non-root user and bind to loopback or VPN overlay",
+                        fixability="manual", approval_required=True)
     if cat == "unknown" and c["running"] and exposure == "public":
         add_finding("WARN", f"discovery.unknown_public_service.{slugify(c['name'])}", "discovery", sid,
                     f"Publicly exposed container service has unknown classification: {c['name']} ({c['image']})",
@@ -1423,6 +1472,12 @@ if unpinned_tag_names:
     add_finding("INFO", "containers.unpinned_latest_tag", "containers", "containers",
                 f"{len(unpinned_tag_names)} running container(s) use unpinned or :latest image tags ({sample_tag})",
                 recommendation="Pin container images to explicit version tags or immutable digests for reproducible deployments",
+                fixability="manual", approval_required=False)
+if no_nnp_names:
+    sample_nnp = ", ".join(no_nnp_names[:5])
+    add_finding("INFO", "containers.missing_no_new_privileges", "containers", "containers",
+                f"{len(no_nnp_names)} running container(s) do not set security_opt no-new-privileges:true ({sample_nnp})",
+                recommendation="Set security_opt no-new-privileges:true to block privilege escalation via SUID/file capabilities inside containers",
                 fixability="manual", approval_required=False)
 
 # 10b. Non-container systemd services
@@ -1502,6 +1557,78 @@ for u in systemd_units:
         evidence.append("classification:corroborated_app_service")
     else:
         final_cat = "unknown"
+    sb_score = None
+    sb_missing = []
+    sb_has_meta_deny = False
+    is_custom_unit = (u["scope"] == "system" and u["fragment_path"].startswith("/etc/systemd/system/"))
+    if is_custom_unit and u["active_state"] in ("active", "activating", "reloading"):
+        sb_score = 0
+        if u.get("dynamic_user", "").lower() == "yes" or (u.get("user") not in ("", "root", "unknown")):
+            sb_score += 15
+        else:
+            sb_missing.append("User/DynamicUser")
+        if u.get("no_new_privileges", "").lower() == "yes":
+            sb_score += 10
+        else:
+            sb_missing.append("NoNewPrivileges")
+        _ps_v = u.get("protect_system", "").lower()
+        if _ps_v == "strict":
+            sb_score += 10
+        elif _ps_v == "full":
+            sb_score += 6
+        else:
+            sb_missing.append("ProtectSystem=strict")
+        if u.get("protect_home", "").lower() in ("yes", "true", "read-only", "tmpfs"):
+            sb_score += 5
+        else:
+            sb_missing.append("ProtectHome")
+        if u.get("private_tmp", "").lower() == "yes":
+            sb_score += 5
+        else:
+            sb_missing.append("PrivateTmp")
+        if u.get("private_devices", "").lower() == "yes":
+            sb_score += 5
+        else:
+            sb_missing.append("PrivateDevices")
+        if u.get("protect_kernel_tunables", "").lower() == "yes":
+            sb_score += 5
+        else:
+            sb_missing.append("ProtectKernelTunables")
+        if u.get("protect_kernel_modules", "").lower() == "yes":
+            sb_score += 5
+        else:
+            sb_missing.append("ProtectKernelModules")
+        if u.get("protect_kernel_logs", "").lower() == "yes":
+            sb_score += 5
+        else:
+            sb_missing.append("ProtectKernelLogs")
+        if u.get("protect_control_groups", "").lower() == "yes":
+            sb_score += 5
+        else:
+            sb_missing.append("ProtectControlGroups")
+        if u.get("private_users", "").lower() == "yes":
+            sb_score += 5
+        else:
+            sb_missing.append("PrivateUsers")
+        if u.get("restrict_address_families", "").strip():
+            sb_score += 5
+        else:
+            sb_missing.append("RestrictAddressFamilies")
+        if u.get("system_call_filter", "").strip():
+            sb_score += 10
+        else:
+            sb_missing.append("SystemCallFilter")
+        _cb_v = u.get("capability_bounding_set", "").strip().lower()
+        if _cb_v != "unknown" and ("cap_sys_admin" not in _cb_v or _cb_v == ""):
+            sb_score += 5
+        else:
+            sb_missing.append("CapabilityBoundingSet")
+        _ipd_v = u.get("ip_address_deny", "").strip().lower()
+        sb_has_meta_deny = any(_t in _ipd_v for _t in ("169.254.169.254", "169.254.0.0/16", "link-local", "any"))
+        if sb_has_meta_deny:
+            sb_score += 5
+        else:
+            sb_missing.append("IPAddressDeny(metadata)")
     services.append({
         "id": sid,
         "display_name": u["id"],
@@ -1531,11 +1658,15 @@ for u in systemd_units:
             "dynamic_user": u["dynamic_user"],
             "privileged": u["user"] == "root",
             "capability_bounding_set": u["capability_bounding_set"],
+            "ambient_capabilities": u["ambient_capabilities"],
             "no_new_privileges": u["no_new_privileges"],
             "protect_system": u["protect_system"],
             "protect_home": u["protect_home"],
             "private_tmp": u["private_tmp"],
             "private_devices": u["private_devices"],
+            "tasks_max": u["tasks_max"],
+            "sandbox_score": sb_score,
+            "missing_sandbox_controls": sb_missing,
         },
         "network": {
             "published_ports": [],
@@ -1583,10 +1714,35 @@ for u in systemd_units:
     ):
         add_finding("WARN", f"systemd.unsandboxed_root_app.{slugify(u['id'])}", "systemd", sid,
                     f"Custom publicly exposed systemd service {u['id']} runs as root without basic sandboxing",
-                    evidence=f"unit={u['fragment_path']},user=root,NoNewPrivileges={u['no_new_privileges']},ProtectSystem={u['protect_system']}",
+                    evidence=f"unit={u['fragment_path']},user=root,NoNewPrivileges={u['no_new_privileges']},ProtectSystem={u['protect_system']},sandbox_score={sb_score}",
                     risk="Remote compromise grants unrestricted host root access",
                     recommendation="Run as a dedicated non-root User= or DynamicUser=yes and enable NoNewPrivileges=yes and ProtectSystem=strict",
                     fixability="manual", approval_required=True)
+    elif (
+        sb_score is not None
+        and final_cat not in ("remote_access", "container_runtime", "system_service")
+    ):
+        _miss_txt = ",".join(sb_missing[:6])
+        if exposure == "public" and sb_score < 50:
+            add_finding("WARN", f"systemd.weak_sandbox.{slugify(u['id'])}", "systemd", sid,
+                        f"Custom exposed systemd service {u['id']} has weak sandboxing (score={sb_score}/100; missing: {_miss_txt})",
+                        evidence=f"unit={u['fragment_path']},sandbox_score={sb_score}",
+                        recommendation="Harden unit with ProtectKernel*, PrivateUsers, RestrictAddressFamilies, SystemCallFilter, and IPAddressDeny=link-local",
+                        fixability="manual", approval_required=True)
+        elif sb_score < 40:
+            add_finding("INFO", f"systemd.custom_service_weak_sandbox.{slugify(u['id'])}", "systemd", sid,
+                        f"Custom systemd service {u['id']} has low sandboxing score ({sb_score}/100; missing: {_miss_txt})",
+                        evidence=f"unit={u['fragment_path']},sandbox_score={sb_score}",
+                        approval_required=False)
+        if exposure == "public" and not sb_has_meta_deny:
+            add_finding("INFO", f"systemd.missing_metadata_ip_deny.{slugify(u['id'])}", "systemd", sid,
+                        f"Custom exposed service {u['id']} lacks IPAddressDeny= for link-local metadata endpoints",
+                        approval_required=False)
+        _tmax = str(u.get("tasks_max") or "").strip().lower()
+        if exposure == "public" and _tmax in ("", "unknown", "infinity", "18446744073709551615"):
+            add_finding("INFO", f"systemd.unbounded_tasks_max.{slugify(u['id'])}", "systemd", sid,
+                        f"Custom exposed service {u['id']} has unbounded TasksMax ({u.get('tasks_max')})",
+                        approval_required=False)
     if (
         u["scope"] == "system"
         and u["active_state"] in ("active", "activating", "reloading")
@@ -1736,6 +1892,19 @@ if IS_ROOT and shutil.which("ssh-keygen"):
                 if len(parts) >= 2:
                     kt = re.search(r"\(([^)]+)\)$", line)
                     ssh_fps.append(f"{owner}:{kt.group(1) if kt else 'unknown'}:{parts[0]}:{parts[1]}")
+
+ssh_host_fps = []
+if shutil.which("ssh-keygen"):
+    for hk_pub in sorted(glob.glob("/etc/ssh/ssh_host_*_key.pub")):
+        if not os.path.isfile(hk_pub) or not os.access(hk_pub, os.R_OK):
+            continue
+        rc_hk, out_hk, _ = run_cmd(["ssh-keygen", "-lf", hk_pub], timeout=5)
+        if rc_hk == 0 and out_hk.strip():
+            line_hk = out_hk.splitlines()[0]
+            parts_hk = line_hk.split()
+            if len(parts_hk) >= 2:
+                kt_hk = re.search(r"\(([^)]+)\)$", line_hk)
+                ssh_host_fps.append(f"{os.path.basename(hk_pub)}:{kt_hk.group(1) if kt_hk else 'unknown'}:{parts_hk[0]}:{parts_hk[1]}")
 
 fw_hash = "unknown"
 if IS_ROOT:
@@ -1992,6 +2161,7 @@ payload = {
         "users": users_snap,
         "sudo_rules_hash": sudo_hash,
         "ssh_authorized_keys_fingerprints": sorted(set(ssh_fps)),
+        "ssh_host_key_fingerprints": sorted(set(ssh_host_fps)),
         "firewall_hash": fw_hash,
         "proxy_config_hashes": proxy_config_hashes,
         "file_capabilities": file_capabilities,

@@ -17,6 +17,8 @@ Maintenance and contribution rules for `server-audit`.
 
 - Default mode makes zero outbound network calls and zero filesystem writes.
 - `--probe-origin`, `--probe-http`, and `--probe-dns` are opt-in and only connect to the user-specified target(s).
+- `--probe-tls-local` is opt-in and only runs bounded `openssl s_client` handshakes against local listeners on the audited host.
+- `--probe-metadata` is opt-in and only checks reachability of link-local cloud metadata endpoints (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`) without reading response bodies.
 - `--check-cves` only queries `https://api.osv.dev` (IPv6-native, distro-aware package matching, discovered lockfiles, and container images via local `trivy`/`grype`/`syft` or read-only `/proc/<pid>/root` extraction).
 - `--check-kev-epss` is opt-in (used with `--check-cves`) and only queries these official endpoints with explicit timeouts:
   - `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json`
@@ -33,7 +35,7 @@ Maintenance and contribution rules for `server-audit`.
 - Never auto-edit firewall rules (`nftables`, `ufw`, `firewalld`), reverse proxy configs (`haproxy.cfg`, Nginx, Caddy, Traefik, Apache), or database configs in `--fix`.
 - Never execute automatic rollbacks, production restores, account locks, password resets, or FIM baseline overwrites.
 - Never print, log, store, or echo database passwords, tokens, private keys, connection strings, `Config.Env` values, full password hashes, or auth file contents. Redact secrets recursively before rendering or writing text, JSON, Markdown, or state output.
-- Write opt-in state and report files (`--state-file`, `--json-out`, `--markdown-out`) atomically with `0600` permissions (`0700` for newly created parent directories).
+- Write opt-in state and report files (`--state-file`, `--json-out`, `--markdown-out`, `--cbom-out`) atomically with `0600` permissions (`0700` for newly created parent directories).
 - Keep exit codes distinct: `0` clean, `1` FAIL findings, `2` usage/runtime error, `3` warnings only, `4` partial audit (no FAIL, incomplete coverage).
 - Validate `sshd` changes with `sshd -t` and roll back immediately on failure.
 - Never run major/minor HAProxy branch upgrades or migrate Varnish to Vinyl Cache automatically.

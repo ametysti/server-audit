@@ -69,6 +69,12 @@ CRED_REL_PATHS = (
     ".pgpass",
     ".my.cnf",
     ".git-credentials",
+    ".config/gh/hosts.yml",
+    ".config/gcloud/application_default_credentials.json",
+    ".vault-token",
+    ".cache/huggingface/token",
+    ".claude.json",
+    ".codex/auth.json",
 )
 
 
@@ -204,6 +210,7 @@ def check_pam_policy(root, add_finding, add_partial):
     auth_files_found = 0
     has_pwquality = False
     has_lockout = False
+    has_nullok = False
     pam_minlen = None
 
     for rel in pam_candidates:
@@ -231,6 +238,8 @@ def check_pam_policy(root, add_finding, add_partial):
                         pam_minlen = val
             if any(m in low for m in ("pam_faillock.so", "pam_tally2.so")):
                 has_lockout = True
+            if "pam_unix.so" in low and re.search(r"\bnullok\b", low):
+                has_nullok = True
 
     pwq_main_minlen = None
     pwq_conf = rpath(root, "/etc/security/pwquality.conf")
@@ -302,6 +311,17 @@ def check_pam_policy(root, add_finding, add_partial):
             "No PAM failure lockout module (pam_faillock/pam_tally2) configured",
             risk="Interactive logins lack brute-force lockout protection at PAM layer",
             recommendation="Configure pam_faillock (with care to avoid locking out operators or break-glass accounts)",
+            fixability="manual",
+            approval_required=True,
+        )
+    if has_nullok:
+        add_finding(
+            "WARN",
+            "accounts.pam.nullok",
+            "/etc/pam.d",
+            "PAM pam_unix.so enables nullok (empty-password accounts can authenticate)",
+            risk="Accounts with empty password fields may be allowed to log in",
+            recommendation="Remove nullok from the PAM auth stack after verifying no account relies on empty passwords",
             fixability="manual",
             approval_required=True,
         )
@@ -445,7 +465,9 @@ def check_lastlog_inactive(root, admin_users, add_finding):
     if not admin_users:
         return
     txt = ""
+    stale = []
     fixture_ll = rpath(root, "/var/log/lastlog.txt")
+    fixture_ll2 = rpath(root, "/var/log/lastlog2.txt")
     if root != "/" and os.path.isfile(fixture_ll) and os.access(fixture_ll, os.R_OK):
         txt = read_text(fixture_ll)
     elif root == "/" and shutil.which("lastlog"):
@@ -463,17 +485,63 @@ def check_lastlog_inactive(root, admin_users, add_finding):
                 txt = r.stdout or ""
         except (OSError, subprocess.TimeoutExpired):
             txt = ""
-    if not txt:
-        return
-    stale = []
-    for line in txt.splitlines()[1:]:
-        parts = line.split()
-        if not parts:
-            continue
-        uname = parts[0]
-        if uname in admin_users and uname != "root":
-            if "Never logged in" not in line:
-                stale.append(uname)
+
+    if txt:
+        for line in txt.splitlines()[1:]:
+            parts = line.split()
+            if not parts:
+                continue
+            uname = parts[0]
+            if uname in admin_users and uname != "root":
+                if "Never logged in" not in line:
+                    stale.append(uname)
+    else:
+        ll2_txt = ""
+        if root != "/" and os.path.isfile(fixture_ll2) and os.access(fixture_ll2, os.R_OK):
+            ll2_txt = read_text(fixture_ll2)
+        elif root == "/" and shutil.which("lastlog2"):
+            try:
+                r = subprocess.run(
+                    ["lastlog2"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=8,
+                    check=False,
+                )
+                if r.returncode == 0:
+                    ll2_txt = r.stdout or ""
+            except (OSError, subprocess.TimeoutExpired):
+                ll2_txt = ""
+        if ll2_txt:
+            cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=180)
+            for line in ll2_txt.splitlines()[1:]:
+                s = line.strip()
+                if not s or "**Never logged in**" in s:
+                    continue
+                parts = s.split()
+                if len(parts) < 3:
+                    continue
+                uname = parts[0]
+                if uname not in admin_users or uname == "root":
+                    continue
+                # Extract trailing date/timestamp (common format: "... Mon Jan  5 12:34:56 +0000 2026")
+                dt_match = re.search(r"([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}(?:\s+[+-]\d{4})?\s+\d{4})$", s)
+                if dt_match:
+                    raw_dt = re.sub(r"\s+", " ", dt_match.group(1))
+                    parsed = None
+                    for fmt in ("%a %b %d %H:%M:%S %z %Y", "%a %b %d %H:%M:%S %Y"):
+                        try:
+                            parsed = datetime.datetime.strptime(raw_dt, fmt)
+                            if parsed.tzinfo is None:
+                                parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+                            break
+                        except ValueError:
+                            continue
+                    if parsed is not None and parsed < cutoff:
+                        stale.append(uname)
+
     if stale:
         add_finding(
             "INFO",

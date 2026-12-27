@@ -53,14 +53,6 @@ run_os_resources_checks() {
         else
             warn "$UPG_COUNT upgradable apk package(s) pending"
         fi
-    elif command -v pacman >/dev/null 2>&1; then
-        PAC_OUT="$(pacman -Qu 2>/dev/null || true)"
-        UPG_COUNT="$(grep -c . <<< "$PAC_OUT" || true)"
-        if [[ "$UPG_COUNT" -eq 0 ]]; then
-            pass "pacman packages up to date (cached db)"
-        else
-            warn "$UPG_COUNT upgradable pacman package(s) pending"
-        fi
     fi
 
     if [[ -f /var/run/reboot-required ]]; then
@@ -70,6 +62,18 @@ run_os_resources_checks() {
         needs-restarting -r >/dev/null 2>&1 || NR_RC=$?
         if [[ "$NR_RC" -eq 1 ]]; then
             warn "System reboot required (needs-restarting -r)"
+        else
+            pass "No reboot required"
+        fi
+    elif command -v dnf >/dev/null 2>&1; then
+        NR_RC=0
+        dnf -q needs-restarting -r >/dev/null 2>&1 || NR_RC=$?
+        if [[ "$NR_RC" -eq 1 ]]; then
+            warn "System reboot required (dnf needs-restarting -r)"
+        elif [[ "$NR_RC" -eq 0 ]]; then
+            pass "No reboot required"
+        elif [[ -d /lib/modules && ! -d "/lib/modules/${KERNEL_VER}" ]]; then
+            warn "Running kernel ${KERNEL_VER} modules directory missing under /lib/modules; reboot required"
         else
             pass "No reboot required"
         fi
